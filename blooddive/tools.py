@@ -106,8 +106,9 @@ DESKTOP_TOOLS: tuple[dict[str, Any], ...] = (
 _SYSTEM_INSTRUCTIONS = (
     "You are bloodDive, a local Windows desktop agent. Carry out the user's request step by step using the declared tools.\n"
     "Call one tool at a time. After each call you receive its result and the updated screen and controls: "
-    "call another tool if more steps are needed, or reply concisely in plain text once the goal is complete. "
+    "verify the screen against the goal, call another tool if more steps are needed, or reply concisely in plain text once the goal is complete. "
     "To answer a question without acting, reply in plain text.\n"
+    "Keep your thought channel very brief (1-2 short sentences; never list all controls). "
     "Control ids change after every step, so use only ids from the latest Controls list. Never click disabled controls. "
     "Never type in-page search queries into the browser 'Address and search bar'; use the site's own search box."
 )
@@ -289,6 +290,13 @@ def parse_gemma_tool_calls(raw: str) -> tuple[str, list[tuple[str, dict[str, Any
     calls: list[tuple[str, dict[str, Any]]] = []
     plain: list[str] = []
     pos = 0
+    # When gemma4.exe runs with thinking enabled, the prompt already opens `<|channel>thought\n`,
+    # so stdout starts mid-thought and closes it with `<channel|>`.
+    first_close = text.find(CHANNEL_CLOSE)
+    first_open = text.find(CHANNEL_OPEN)
+    if first_close != -1 and (first_open == -1 or first_close < first_open):
+        thoughts.append(re.sub(r"^\s*thought\b", "", text[:first_close]).strip())
+        pos = first_close + len(CHANNEL_CLOSE)
 
     def find(token: str, start: int) -> int:
         at = text.find(token, start)

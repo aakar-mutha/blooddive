@@ -883,8 +883,7 @@ class BloodGemma4Backend(BloodQwen35Backend):
             str(exe),
             "--model", str(model_dir),
             "--backend", self.config.npu_backend,
-            "--no-think",
-            "--max-tokens", "128",
+            "--max-tokens", "512",
             "--ctx", str(self.config.qwen35_ctx),
             "--kv-quant", "q8",
             "--temp", "0",
@@ -967,7 +966,15 @@ class BloodGemma4Backend(BloodQwen35Backend):
     ) -> str:
         if self.awaiting_tool_response:
             reset = True
-        return super().generate(system_prompt, user_prompt, max_tokens=max_tokens, image=image, reset=reset)
+        reply = super().generate(system_prompt, user_prompt, max_tokens=max_tokens, image=image, reset=reset)
+        # Strip Gemma 4 native thinking channel (including pre-opened thought ending at `<channel|>`)
+        if "<channel|>" in reply:
+            first_close = reply.find("<channel|>")
+            first_open = reply.find("<|channel>")
+            if first_open == -1 or first_close < first_open:
+                reply = reply[first_close + len("<channel|>") :]
+            reply = re.sub(r"<\|channel>.*?<channel\|>", "", reply, flags=re.DOTALL)
+        return reply.strip()
 
     def _send_turn_locked(
         self, image_cmd: str, text_cmd: str, text: str, image: Optional[tuple[bytes, int, int]]

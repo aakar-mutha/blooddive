@@ -134,10 +134,13 @@ def search_field_target(elements: list[UIElement]) -> Optional[UIElement]:
             in_page.append(el)
     if in_page:
         return in_page[0]
-    # If there is a single focused Edit/ComboBox on screen, use it
+    # Only fall back to a focused Edit/ComboBox if it is NOT clearly a chat/message/composer box
+    _NON_SEARCH_HINTS = ("message", "chat", "copilot", "reply", "comment", "compose", "prompt", "terminal", "code")
     for el in elements:
         if el.is_enabled and el.has_focus and el.role in ("Edit", "ComboBox") and not el.is_password:
-            return el
+            lbl = (el.label or "").lower()
+            if not any(h in lbl for h in _NON_SEARCH_HINTS):
+                return el
     if address_bar:
         return address_bar[0]
     return None
@@ -1036,6 +1039,11 @@ class DecisionCascade:
             eid = str(obj.get("id") or "").strip("[] ")
             el = snap.element_by_id(eid) if eid else None
             submit = bool(obj.get("submit", False))
+            # Typing into a browser address bar without Enter leaves the URL un-navigated.
+            if not submit and el is not None and el.label:
+                lbl_low = el.label.lower()
+                if "address" in lbl_low or "location bar" in lbl_low:
+                    submit = True
             return ProposedAction(
                 kind=ActionKind.TYPE,
                 description=f"Type {text!r}" + (f" into {el.label!r}" if el and el.label else "") + (" + Enter" if submit else ""),

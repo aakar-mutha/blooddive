@@ -1115,13 +1115,13 @@ def test_gemma4_native_backend_launch_ingest_and_selection(tmp_path, monkeypatch
         ("--backend", "tri"),
         ("--ctx", "8192"),
         ("--kv-quant", "q8"),
-        ("--max-tokens", "128"),
+        ("--max-tokens", "512"),
         ("--temp", "0"),
         ("--dsp-dir", str(tmp_path)),
         ("--vision-tokens", "140"),
     ):
         assert cmd[cmd.index(flag) + 1] == value
-    assert "--no-think" in cmd and "--chat" in cmd and "--vision" in cmd
+    assert "--no-think" not in cmd and "--chat" in cmd and "--vision" in cmd
     assert "--mtp" not in cmd
 
     text_only = make_cfg(enable_vision_in_llm=False, enable_vision_fallback=False)

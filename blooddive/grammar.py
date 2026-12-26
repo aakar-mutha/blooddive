@@ -412,7 +412,12 @@ def _parse_single(text: str) -> Optional[ProposedAction]:
     if m_search:
         query = (m_search.group(1) or m_search.group(2) or m_search.group(3) or "").strip(" .!?")
         query = re.sub(r"\s+(?:now|please)$", "", query, flags=re.IGNORECASE).strip()
-        if query and query.lower() not in ("for", "the", "a", "it", "this") and len(query) <= 120 and not query.lower().startswith(("me ", "on page")):
+        if (
+            query
+            and query.lower() not in ("for", "the", "a", "it", "this")
+            and len(query) <= 120
+            and not query.lower().startswith(("me ", "on page", "go to ", "open ", "click ", "switch to "))
+        ):
             return ProposedAction(
                 kind=ActionKind.TYPE,
                 description=f"Search for {query!r}",
