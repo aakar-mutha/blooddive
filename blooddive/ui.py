@@ -22,8 +22,8 @@ from ctypes import wintypes
 from typing import Optional
 
 from .capture import capture_rect_rgb_scaled
-from .cascade import DecisionCascade
-from .executor import WindowsExecutor
+from .cascade import DecisionCascade, screen_signature
+from .executor import WindowsExecutor, is_escape_pressed, settle_delay_ms
 from .grammar import check_session_control, is_ignorable_voice_fragment
 from .memory import MemoryStore
 from .models import create_backend
@@ -38,6 +38,7 @@ from .types import (
     Config,
     ProposedAction,
     ScreenSnapshot,
+    StepRecord,
 )
 from .voice import ParakeetSTT, VoiceListener
 
@@ -112,6 +113,12 @@ class BloodDiveApp:
         self._target_title: str = ""
         self._pending: Optional[tuple[str, ProposedAction, ScreenSnapshot, SafetyDecision]] = None
         self._cancel_evt = threading.Event()
+        # Active goal. `_session` changes on every start/stop so late worker results and timers are dropped.
+        self._session = 0
+        self._goal: str = ""
+        self._step_history: list[StepRecord] = []
+        self._step_num = 1
+        self._executing = False
         self._last_undoable = False
         self._mic_active = False
 
@@ -462,6 +469,10 @@ class BloodDiveApp:
         self.root.after(1000, self._poll_foreground_app)
 
     def _poll_ui_queue(self) -> None:
+        # Between steps another app has focus, so Tk never sees Esc. Skipped while executing (the executor
+        # watches Esc itself, and may be pressing it) and while an approval card is already holding the loop.
+        if self._goal and not self._executing and self._pending is None and is_escape_pressed():
+            self.stop_current()
         while True:
             try:
                 kind, payload = self._ui_queue.get_nowait()
@@ -538,9 +549,33 @@ class BloodDiveApp:
         self.entry_var.set("")
         self._start_task(text)
 
+    def _begin_session(self, goal: str) -> None:
+        self._session += 1
+        self._goal = goal
+        self._step_history = []
+        self._step_num = 1
+        self._executing = False
+
+    def _end_session(self) -> None:
+        self._begin_session("")
+
+    def _is_stale(self, session: int) -> bool:
+        return session != self._session or self._cancel_evt.is_set()
+
+    def _step_meta(self, text: str, action: Optional[ProposedAction] = None) -> str:
+        """Prefix card metadata with `Step n/max` while a multi-step goal is running."""
+        multi = self._step_num > 1 or (action is not None and not action.done and not action.remainder)
+        return f"Step {self._step_num}/{self.config.max_steps_per_task} · {text}" if multi else text
+
     def _start_task(self, task: str) -> None:
         self._cancel_evt.clear()
+        self._begin_session(task)
         self._pending = None
+        self._plan_step()
+
+    def _plan_step(self) -> None:
+        """Observe the current foreground window and plan the next step of the active goal."""
+        task = self._goal
         self.overlay.clear()
         hwnd, title, app, _pid, _rect = get_foreground_info(exclude_hwnds=self._own_hwnds)
         if hwnd and hwnd not in self._own_hwnds:
@@ -553,11 +588,23 @@ class BloodDiveApp:
         self._show_card(
             f"Planning: {task[:58]}",
             f"Reading {self._target_app or 'screen'} via Windows UI Automation…",
-            meta="working",
+            meta=self._step_meta("working"),
             buttons=[("Stop (Esc)", self.stop_current, BG_CHIP)],
         )
-        target_hwnd = self._target_hwnd
-        threading.Thread(target=self._plan_worker, args=(task, target_hwnd), daemon=True).start()
+        threading.Thread(
+            target=self._plan_worker,
+            args=(task, self._target_hwnd),
+            kwargs={"step_num": self._step_num, "history": list(self._step_history), "session": self._session},
+            daemon=True,
+        ).start()
+
+    def _continue_goal(self, session: int) -> None:
+        if not self._is_stale(session):
+            self._plan_step()
+
+    def _continue_remainder(self, session: int, remainder: str) -> None:
+        if not self._is_stale(session):
+            self._start_task(remainder)
 
     def _on_voice_speech_start(self) -> None:
         """Skyfall Voice Head Start: pre-walk the live UIA tree WHILE the user is still speaking!"""
@@ -570,25 +617,37 @@ class BloodDiveApp:
                 pass
         threading.Thread(target=_prewalk, daemon=True).start()
 
-    def _plan_worker(self, task: str, target_hwnd: int) -> None:
+    def _plan_worker(
+        self, task: str, target_hwnd: int, step_num: int, history: list[StepRecord], session: int
+    ) -> None:
         self._pause_delta_stream()
         try:
             # Reuse the speculative head-start UIA snapshot if fresh (< 2.5 s) -> ~0 ms UIA latency!
-            snap = self.walker.snapshot(hwnd=target_hwnd or None, use_cache=True, exclude_hwnds=self._own_hwnds)
-            if self._cancel_evt.is_set():
+            # Later steps must see the effect of the previous action, so they always re-walk.
+            snap = self.walker.snapshot(hwnd=target_hwnd or None, use_cache=step_num == 1, exclude_hwnds=self._own_hwnds)
+            if self._is_stale(session):
                 return
-            action = self.cascade.decide(task, snap, session_allowed_apps=self.session_allowed_apps)
-            if self._cancel_evt.is_set():
+            action = self.cascade.decide(
+                task,
+                snap,
+                session_allowed_apps=self.session_allowed_apps,
+                history=history,
+                step_num=step_num,
+                max_steps=self.config.max_steps_per_task,
+            )
+            if self._is_stale(session):
                 return
             dec = evaluate_safety(action, snap, task, self.config, self.session_allowed_apps)
-            self._ui_queue.put(("proposal", (task, action, snap, dec)))
+            self._ui_queue.put(("proposal", (task, action, snap, dec, session)))
         finally:
             self._resume_delta_stream()
 
     def _present_proposal(
-        self, task: str, action: ProposedAction, snap: ScreenSnapshot, dec: SafetyDecision
+        self, task: str, action: ProposedAction, snap: ScreenSnapshot, dec: SafetyDecision, session: int
     ) -> None:
-        meta = f"{action.stage} · {action.latency_ms:.1f} ms"
+        if self._is_stale(session):
+            return
+        meta = self._step_meta(f"{action.stage} · {action.latency_ms:.1f} ms", action)
         pt = action.target_point()
         rect = action.element.rect if action.element else None
 
@@ -596,14 +655,15 @@ class BloodDiveApp:
         if rect is not None or pt is not None:
             self.overlay.show_target(rect=rect, point=pt, label=action.description, duration_ms=5000)
 
-        # Read-only answers, pointing, asks, declines
-        if action.kind in (ActionKind.ANSWER, ActionKind.POINT, ActionKind.HIGHLIGHT, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP):
-            self._set_orb(EMERALD if action.kind in (ActionKind.ANSWER, ActionKind.POINT) else ACCENT)
+        # Goal completion, read-only answers, pointing, asks, declines
+        if action.kind in (ActionKind.DONE, ActionKind.ANSWER, ActionKind.POINT, ActionKind.HIGHLIGHT, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP):
+            self._end_session()
+            self._set_orb(EMERALD if action.kind in (ActionKind.DONE, ActionKind.ANSWER, ActionKind.POINT) else ACCENT)
             self.audit.record("readonly", task=task, app_name=snap.app_name, window_title=snap.window_title, action=action)
             if action.stage != "memory":
                 self.memory.record_interaction(task=task, app_name=snap.app_name, window_title=snap.window_title, action=action, status="ok", result_text=action.text)
             self._show_card(
-                action.description,
+                "Done" if action.kind == ActionKind.DONE else action.description,
                 action.text or action.description,
                 meta=meta,
                 buttons=[("Dismiss", self._hide_card, BG_CHIP)],
@@ -612,6 +672,7 @@ class BloodDiveApp:
 
         # Blocked by safety
         if dec.blocked:
+            self._end_session()
             self._set_orb(ACCENT)
             self.audit.record("blocked", task=task, app_name=snap.app_name, window_title=snap.window_title, action=action, status=dec.block_reason)
             self._show_card("Blocked by safety", dec.block_reason, meta=meta, buttons=[("Dismiss", self._hide_card, BG_CHIP)])
@@ -619,6 +680,7 @@ class BloodDiveApp:
 
         # Just Show Me tutor mode
         if dec.just_show_only:
+            self._end_session()
             self._set_orb(EMERALD)
             self.audit.record("just_show", task=task, app_name=snap.app_name, window_title=snap.window_title, action=action)
             self._show_card(
@@ -636,7 +698,7 @@ class BloodDiveApp:
             reason = dec.confirmation_reason or f"Allow bloodDive to act in {snap.app_name or 'this app'}?"
             self._show_card(
                 f"Review: {action.description}",
-                reason,
+                f"{action.thought}\n{reason}" if action.thought else reason,
                 meta=meta,
                 buttons=self._approval_buttons(dec),
             )
@@ -676,6 +738,7 @@ class BloodDiveApp:
             return
         _task, action, snap, _dec = self._pending
         self._pending = None
+        self._end_session()
         rect = action.element.rect if action.element else None
         self.overlay.show_target(rect=rect, point=action.target_point(), label=action.description, duration_ms=5000)
         self._set_orb(EMERALD)
@@ -689,16 +752,18 @@ class BloodDiveApp:
     def _execute_async(self, task: str, action: ProposedAction, snap: ScreenSnapshot) -> None:
         # Clear full-screen overlay before posting real mouse/keyboard input
         self.overlay.clear()
+        self._executing = True
         self._set_orb(ACCENT)
+        target_line = f"Target: {snap.app_name or 'Windows'} · Press Esc or move mouse to stop."
         self._show_card(
             f"Acting: {action.description}",
-            f"Target: {snap.app_name or 'Windows'} · Press Esc or move mouse to stop.",
-            meta=f"{action.stage} · {action.latency_ms:.1f} ms",
+            f"{action.thought}\n{target_line}" if action.thought else target_line,
+            meta=self._step_meta(f"{action.stage} · {action.latency_ms:.1f} ms", action),
             buttons=[("Stop (Esc)", self.stop_current, ACCENT)],
         )
-        threading.Thread(target=self._exec_worker, args=(task, action, snap), daemon=True).start()
+        threading.Thread(target=self._exec_worker, args=(task, action, snap, self._session), daemon=True).start()
 
-    def _exec_worker(self, task: str, action: ProposedAction, snap: ScreenSnapshot) -> None:
+    def _exec_worker(self, task: str, action: ProposedAction, snap: ScreenSnapshot, session: int) -> None:
         self._pause_delta_stream()
         try:
             res = self.executor.execute(action, snap=snap)
@@ -728,12 +793,54 @@ class BloodDiveApp:
                     )
                 except Exception:
                     pass
-            self._ui_queue.put(("result", (task, action, res)))
+            self._ui_queue.put(("result", (action, snap, res, session)))
         finally:
             self._resume_delta_stream()
 
-    def _present_result(self, task: str, action: ProposedAction, res) -> None:
+    def _present_result(self, action: ProposedAction, snap: ScreenSnapshot, res, session: int) -> None:
         self._last_undoable = bool(res.undoable)
+        if self._is_stale(session):
+            return
+        self._executing = False
+        self._step_history.append(
+            StepRecord(
+                step=self._step_num,
+                action_kind=action.kind.value,
+                description=action.description,
+                thought=action.thought,
+                result=res.message,
+                app_name=snap.app_name,
+                window_title=snap.window_title,
+                screen_sig=screen_signature(snap),
+            )
+        )
+        meta = self._step_meta(f"{action.stage} · {action.latency_ms:.1f} ms", action)
+        wants_more = res.ok and not action.remainder and self.config.enable_multi_step and not action.done
+
+        # Observe -> reason -> act -> verify: re-plan against the changed screen until the goal is done
+        if wants_more and self._step_num < self.config.max_steps_per_task:
+            self._set_orb(AMBER)
+            self._show_card(
+                res.message,
+                f"{action.thought}\nChecking the screen for the next step…" if action.thought else "Checking the screen for the next step…",
+                meta=meta,
+                buttons=[("Stop (Esc)", self.stop_current, BG_CHIP)],
+            )
+            self._step_num += 1
+            self.root.after(settle_delay_ms(action.kind), lambda: self._continue_goal(session))
+            return
+
+        if wants_more:
+            self._end_session()
+            self._set_orb(ACCENT)
+            self._show_card(
+                "Step limit reached",
+                f"{res.message}\nStopped after {self.config.max_steps_per_task} steps without confirming the goal was complete.",
+                meta=meta,
+                buttons=[("Dismiss", self._hide_card, BG_CHIP)],
+            )
+            return
+
         self._set_orb(EMERALD if res.ok else ACCENT)
         btns = []
         if res.undoable:
@@ -742,14 +849,16 @@ class BloodDiveApp:
         self._show_card(
             "Done" if res.ok else ("Paused" if res.interrupted else "Stopped"),
             res.message,
-            meta=f"{action.stage} · {action.latency_ms:.1f} ms",
+            meta=meta,
             buttons=btns,
         )
         # Continue compound remainder automatically after a settle delay
-        if res.ok and action.remainder and not self._cancel_evt.is_set():
+        if res.ok and action.remainder:
             rem = action.remainder
             delay_ms = 1800 if action.kind in (ActionKind.OPEN_APP, ActionKind.OPEN_URL) else 650
-            self.root.after(delay_ms, lambda: self._start_task(rem))
+            self.root.after(delay_ms, lambda: self._continue_remainder(session, rem))
+        else:
+            self._end_session()
 
     def _undo_last(self) -> None:
         undo_act = ProposedAction(kind=ActionKind.PRESS, description="Undo", keys=["ctrl", "z"])
@@ -759,6 +868,7 @@ class BloodDiveApp:
 
     def stop_current(self) -> None:
         self._cancel_evt.set()
+        self._end_session()
         self._pending = None
         self.overlay.clear()
         self._set_orb(ACCENT)

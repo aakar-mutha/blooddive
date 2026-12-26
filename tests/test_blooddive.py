@@ -19,7 +19,7 @@ from blooddive.capture import (
     compute_vision_dims,
     rgb_frame_mad,
 )
-from blooddive.cascade import DecisionCascade
+from blooddive.cascade import DecisionCascade, _has_multi_step_cues, _is_screen_question, screen_signature
 from blooddive.grammar import (
     check_session_control,
     is_ignorable_voice_fragment,
@@ -30,7 +30,16 @@ from blooddive.grammar import (
 from blooddive.mcp_server import BloodDiveMCPServer
 from blooddive.safety import deterministic_shuffle, evaluate_safety
 from blooddive.screen import UIAWalker, _enrich_unlabeled_buttons, parse_tree_fixture
-from blooddive.types import ActionKind, AppPolicy, Config, ProposedAction, Rect, ScreenSnapshot, UIElement
+from blooddive.types import (
+    ActionKind,
+    AppPolicy,
+    Config,
+    ProposedAction,
+    Rect,
+    ScreenSnapshot,
+    StepRecord,
+    UIElement,
+)
 
 
 FIXTURE_MAIL = """
@@ -1089,9 +1098,10 @@ def test_gemma4_native_backend_launch_ingest_and_selection(tmp_path, monkeypatch
         ("--backend", "tri"),
         ("--ctx", "8192"),
         ("--kv-quant", "q8"),
-        ("--max-tokens", "96"),
+        ("--max-tokens", "112"),
         ("--temp", "0"),
         ("--dsp-dir", str(tmp_path)),
+        ("--vision-tokens", "140"),
     ):
         assert cmd[cmd.index(flag) + 1] == value
     assert "--no-think" in cmd and "--chat" in cmd and "--vision" in cmd
@@ -1102,7 +1112,14 @@ def test_gemma4_native_backend_launch_ingest_and_selection(tmp_path, monkeypatch
     b_text.warmup()
     b_text.close()
     assert "--vision" not in captured_cmds[-1]
+    assert "--vision-tokens" not in captured_cmds[-1]
     assert b_text.supports_streaming_ingest is False
+
+    # 0 keeps the engine's own default budget
+    b_default = BloodGemma4Backend(make_cfg(gemma4_vision_tokens=0))
+    b_default.warmup()
+    b_default.close()
+    assert "--vision" in captured_cmds[-1] and "--vision-tokens" not in captured_cmds[-1]
 
     # Persistent KV delta streaming is inherited
     q = BloodGemma4Backend(make_cfg())
@@ -1134,3 +1151,327 @@ def test_gemma4_native_backend_launch_ingest_and_selection(tmp_path, monkeypatch
     assert [c.split(" ", 1)[0] for c in sent_cmds] == ["/ingest", "/ingest_text", "/image"]
     assert q.ctx_pos == 400
     assert list(q._tmp_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Question Routing & Multi-Step Execution
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        # Parakeet appends "?" to polite requests: these are actions, not questions
+        ("Can you please optimize this according to the repositories?", False),
+        ("Can you please optimize this according to the repositories that I am?", False),
+        ("Could you click Submit?", False),
+        ("Okay, can you optimize this?", False),
+        ("Will you optimize this?", False),
+        ("Please optimize this?", False),
+        ("What's on my screen?", True),
+        ("Why are you installing the app?", True),
+        ("Can you see the red button?", True),
+        ("Hey bloodDive, can you see the red button?", True),
+        ("Could you please describe this page?", True),
+        ("Any errors here?", True),
+    ],
+)
+def test_screen_question_routing(task, expected):
+    assert _is_screen_question(task) is expected
+
+
+def test_polite_request_reaches_action_planner_not_visual_qa():
+    snap = parse_tree_fixture(FIXTURE_MAIL, app_name="outlook")
+    fake = FakeModel(['{"thought":"Archive tidies the inbox","action":"click","id":"e2","done":true}'])
+    a = DecisionCascade(Config(), model=fake).decide("Can you please optimize this inbox?", snap, allow_ocr=False)
+    assert a.kind == ActionKind.CLICK and a.element.label == "Archive"
+    assert a.thought == "Archive tidies the inbox" and a.done is True
+
+
+def _record(step: int, action: ProposedAction, snap: ScreenSnapshot, result: str = "ok") -> StepRecord:
+    return StepRecord(
+        step=step,
+        action_kind=action.kind.value,
+        description=action.description,
+        thought=action.thought,
+        result=result,
+        app_name=snap.app_name,
+        window_title=snap.window_title,
+        screen_sig=screen_signature(snap),
+    )
+
+
+def test_multi_step_cascade_runs_until_done():
+    goal = "bring up notepad then hit Compose"
+    before = parse_tree_fixture('Button "Start" (0, 0, 50, 50)', app_name="explorer", window_title="Desktop")
+    after = parse_tree_fixture(FIXTURE_MAIL, app_name="notepad", window_title="Notepad")
+    fake = FakeModel([
+        '{"thought":"Notepad is not open","action":"open_app","app":"notepad","done":false}',
+        '{"thought":"Compose is visible","action":"click","id":"e1","done":false}',
+        '{"thought":"The draft is open","action":"done","text":"Opened Notepad and started a draft."}',
+    ])
+    cas = DecisionCascade(Config(), model=fake)
+
+    a1 = cas.decide(goal, before, allow_ocr=False)
+    assert a1.kind == ActionKind.OPEN_APP and a1.done is False and a1.thought == "Notepad is not open"
+    assert a1.to_dict()["done"] is False and a1.to_dict()["thought"] == a1.thought
+    assert "Steps so far" not in fake.calls[0][1]
+    assert '"action":"done"' in fake.calls[0][0]
+
+    history = [_record(1, a1, before, "Opened Notepad")]
+    a2 = cas.decide(goal, after, allow_ocr=False, history=history, step_num=2, max_steps=6)
+    assert a2.kind == ActionKind.CLICK and a2.element.label == "Compose" and a2.done is False
+    prompt = fake.calls[1][1]
+    assert goal in prompt and "Step 2/6" in prompt
+    assert "1. Open Notepad" in prompt and "Opened Notepad" in prompt
+
+    history.append(_record(2, a2, after))
+    a3 = cas.decide(goal, after, allow_ocr=False, history=history, step_num=3, max_steps=6)
+    assert a3.kind == ActionKind.DONE and a3.done is True
+    assert a3.text == "Opened Notepad and started a draft."
+    assert a3.needs_confirmation is False
+    # The per-app approval gate must not hold up a completion card
+    dec = evaluate_safety(a3, after, goal, Config(), set())
+    assert not (dec.blocked or dec.needs_confirmation or dec.needs_app_approval)
+    assert len(fake.calls) == 3
+
+
+def test_multi_step_done_defaults_and_instant_layer():
+    snap = parse_tree_fixture(FIXTURE_MAIL, app_name="outlook")
+    click = '{"action":"click","id":"e2"}'
+
+    def decide(task, reply=click, cfg=None, **kw):
+        return DecisionCascade(cfg or Config(), model=FakeModel([reply])).decide(task, snap, allow_ocr=False, **kw)
+
+    # No verdict from the model: one-shot requests finish, multi-step goals and later steps re-observe
+    assert decide("tidy up this email").done is True
+    assert decide("tidy up this email and start a new one").done is False
+    assert decide("tidy up this email", step_num=2).done is False
+    # An explicit verdict wins, including the string form small models emit
+    assert decide("tidy up this and that", '{"action":"click","id":"e2","done":true}').done is True
+    assert decide("tidy up this email", '{"action":"click","id":"e2","done":"false"}').done is False
+    # Disabled: never loops
+    assert decide("tidy up this and that", '{"action":"click","id":"e2","done":false}', Config(enable_multi_step=False)).done is True
+
+    assert _has_multi_step_cues("use the profile work and go to google.com")
+    assert _has_multi_step_cues("switch into my work profile into slack")
+    assert not _has_multi_step_cues('put "salt and pepper" in the box')
+
+    # Instant commands stay single-step at step 1; a compound remainder marks more work
+    offline = DecisionCascade(Config(), model=None)
+    assert offline.decide("scroll down", snap).done is True
+    compound = offline.decide("open calculator and type 2+2", snap)
+    assert compound.remainder == "type 2+2" and compound.done is False
+
+    # Later steps bypass instant rules so the model can report completion
+    later = decide("scroll down", '{"action":"done","text":"Scrolled."}', step_num=2)
+    assert later.kind == ActionKind.DONE
+
+    # Searching from a browser with no search box must not drop the rest of the request
+    browser = ScreenSnapshot(hwnd=1, window_title="B", app_name="brave", process_id=1, window_rect=Rect(0, 0, 10, 10))
+    search = offline.decide("search for skydive then scroll down", browser)
+    assert search.kind == ActionKind.OPEN_URL and search.remainder == "scroll down"
+
+
+def test_multi_step_stuck_guard():
+    goal = "archive everything and stop when empty"
+    snap = parse_tree_fixture(FIXTURE_MAIL, app_name="outlook")
+    fake = FakeModel(['{"action":"click","id":"e2","done":false}'] * 4)
+    cas = DecisionCascade(Config(), model=fake)
+    history: list[StepRecord] = []
+    for step in (1, 2):
+        a = cas.decide(goal, snap, allow_ocr=False, history=history, step_num=step)
+        assert a.kind == ActionKind.CLICK
+        history.append(_record(step, a, snap))
+
+    stuck = cas.decide(goal, snap, allow_ocr=False, history=history, step_num=3)
+    assert stuck.kind == ActionKind.ASK and stuck.stage == "planner" and stuck.done is True
+    assert stuck.description == "Stopped: screen did not change"
+    assert len(fake.calls) == 2  # the guard runs before the model
+
+    # Same repeated action, but the screen moved on: keep going
+    changed = parse_tree_fixture(FIXTURE_MAIL + '\nButton "Undo" (0, 0, 50, 20)', app_name="outlook")
+    assert cas.decide(goal, changed, allow_ocr=False, history=history, step_num=3).kind == ActionKind.CLICK
+
+
+class _FakeRoot:
+    """Collects Tk `after` timers so tests can fire them by hand."""
+
+    def __init__(self) -> None:
+        self.timers: list[tuple[int, object]] = []
+
+    def after(self, delay_ms, fn) -> None:
+        self.timers.append((delay_ms, fn))
+
+
+def _make_headless_app(monkeypatch, cfg: Config, responses: list[str]):
+    """A BloodDiveApp with its real loop logic but no Tk, desktop input, or worker threads."""
+    import queue
+    import threading
+    from types import SimpleNamespace
+
+    import blooddive.ui as ui_mod
+    from blooddive.executor import ExecutionResult
+
+    class InlineThread:
+        def __init__(self, target, args=(), kwargs=None, **_kw) -> None:
+            self._run = lambda: target(*args, **(kwargs or {}))
+
+        def start(self) -> None:
+            self._run()
+
+    monkeypatch.setattr(ui_mod, "threading", SimpleNamespace(Thread=InlineThread))
+    monkeypatch.setattr(ui_mod, "get_foreground_info", lambda **_kw: (0, "", "", 0, Rect(0, 0, 0, 0)))
+    monkeypatch.setattr(ui_mod, "is_escape_pressed", lambda: False)
+
+    snap = parse_tree_fixture(FIXTURE_MAIL, app_name="outlook")
+    app = ui_mod.BloodDiveApp.__new__(ui_mod.BloodDiveApp)
+    app.config = cfg
+    app.root = _FakeRoot()
+    app.backend = None
+    app.screen_stream = None
+    app.session_allowed_apps = set()
+    app._delta_lock = threading.Lock()
+    app._delta_pause_count = 0
+    app._own_hwnds = set()
+    app._target_hwnd, app._target_app, app._target_title = 0, "", ""
+    app._ui_queue = queue.Queue()
+    app._pending = None
+    app._cancel_evt = threading.Event()
+    app._session = 0
+    app._end_session()
+    noop = SimpleNamespace(record=lambda *a, **k: None, record_interaction=lambda **k: None)
+    app.audit = app.memory = noop
+    app.overlay = SimpleNamespace(clear=lambda: None, show_target=lambda **k: None)
+    app.walker = SimpleNamespace(snapshot=lambda **_kw: snap, invalidate_cache=lambda: None)
+    app.model = FakeModel(responses)
+    app.cascade = DecisionCascade(cfg, model=app.model)
+    app.executed = []
+
+    def execute(action, snap=None):
+        app.executed.append(action.description)
+        return ExecutionResult(True, f"Done: {action.description}")
+
+    app.executor = SimpleNamespace(execute=execute)
+    app.cards = []
+    app._show_card = lambda title, body, meta="", buttons=None: app.cards.append((title, body, meta))
+    app._hide_card = lambda: None
+    app._set_orb = lambda _c: None
+    return app, ui_mod
+
+
+STEP_ARCHIVE = '{"thought":"Archive it","action":"click","id":"e2","done":false}'
+STEP_FORWARD = '{"thought":"Now forward","action":"click","id":"e3","done":false}'
+STEP_DONE = '{"action":"done","text":"All finished."}'
+
+
+def test_ui_multi_step_loop_approval_and_completion(monkeypatch):
+    app, _ = _make_headless_app(monkeypatch, Config(), [STEP_ARCHIVE, STEP_FORWARD, STEP_DONE])
+    app._start_task("tidy up my mail and tell the team")
+    app._poll_ui_queue()
+
+    # Step 1 waits at the per-app approval card; nothing has run
+    assert app._pending is not None and app.executed == []
+    title, body, meta = app.cards[-1]
+    assert title.startswith("Review:") and "Archive it" in body and meta.startswith("Step 1/15")
+
+    # Approving runs step 1 and schedules step 2 by itself
+    app.root.timers.clear()
+    app._approve(always=False)
+    app._poll_ui_queue()
+    assert app.executed == ["Click Button 'Archive'"]
+    assert app._step_num == 2 and app._step_history[0].thought == "Archive it"
+    delay, resume = app.root.timers[0]
+    assert delay == 550
+
+    # Step 2 is already approved for this app, so it runs straight through
+    app.root.timers.clear()
+    resume()
+    app._poll_ui_queue()
+    app._poll_ui_queue()
+    assert app.executed[-1] == "Click Button 'Forward'"
+    assert any(m.startswith("Step 2/15") for _t, _b, m in app.cards)
+    assert "1. Click Button 'Archive'" in app.model.calls[1][1]
+
+    resume = next(fn for ms, fn in app.root.timers if ms == 550)
+    resume()
+    app._poll_ui_queue()
+    assert app.cards[-1][:2] == ("Done", "All finished.")
+    assert app._goal == "" and app._step_history == []
+    assert len(app.executed) == 2
+
+
+def test_ui_multi_step_stop_and_step_limit(monkeypatch):
+    cfg = Config(policy=AppPolicy.ALLOW_ALL, max_steps_per_task=2)
+
+    # Esc between steps, while another app has focus, drops the scheduled step
+    app, ui_mod = _make_headless_app(monkeypatch, cfg, [STEP_ARCHIVE, STEP_FORWARD])
+    app._start_task("tidy up my mail and tell the team")
+    app._poll_ui_queue()
+    resume = next(fn for ms, fn in app.root.timers if ms == 550)
+    monkeypatch.setattr(ui_mod, "is_escape_pressed", lambda: True)
+    app._poll_ui_queue()
+    assert app._cancel_evt.is_set() and app._goal == "" and app._step_history == []
+    resume()
+    assert len(app.model.calls) == 1 and len(app.executed) == 1
+
+    # A timer from a stopped goal must not resume into a newer one
+    monkeypatch.setattr(ui_mod, "is_escape_pressed", lambda: False)
+    app._start_task("scroll down")
+    resume()
+    assert app._goal == "scroll down" and len(app.model.calls) == 1
+
+    # The step limit ends the loop and says the goal was not confirmed
+    app, _ = _make_headless_app(monkeypatch, cfg, [STEP_ARCHIVE, STEP_FORWARD, STEP_DONE])
+    app._start_task("tidy up my mail and tell the team")
+    app._poll_ui_queue()
+    next(fn for ms, fn in app.root.timers if ms == 550)()
+    app._poll_ui_queue()
+    assert app.cards[-1][0] == "Step limit reached"
+    assert app._goal == "" and len(app.executed) == 2
+
+
+def test_cli_act_multi_step_loop(monkeypatch, capsys, tmp_path):
+    from types import SimpleNamespace
+
+    import blooddive.cli as cli_mod
+    from blooddive.executor import ExecutionResult
+
+    cfg_dir = str(tmp_path)
+    monkeypatch.setattr(cli_mod.Config, "load", classmethod(lambda cls: cls(data_dir=cfg_dir)))
+    snap = parse_tree_fixture(FIXTURE_MAIL, app_name="outlook")
+    monkeypatch.setattr(cli_mod, "UIAWalker", lambda: SimpleNamespace(snapshot=lambda **_kw: snap, close=lambda: None))
+    monkeypatch.setattr(cli_mod, "_settle", lambda _ms: True)
+    executed: list[str] = []
+
+    def execute(action, snap=None):
+        executed.append(action.description)
+        return ExecutionResult(True, "ok")
+
+    monkeypatch.setattr(cli_mod, "WindowsExecutor", lambda _cfg: SimpleNamespace(execute=execute))
+
+    def run(*argv: str) -> str:
+        executed.clear()
+        model = FakeModel([STEP_ARCHIVE, STEP_FORWARD, STEP_DONE])
+        model.close = lambda: None
+        monkeypatch.setattr(cli_mod, "create_backend", lambda _cfg: model)
+        assert cli_mod.main(["act", *argv]) == 0
+        return capsys.readouterr().out
+
+    goal = "tidy up my mail and tell the team"
+    out = run(goal, "--execute")
+    assert "[Step 1/15] thought: Archive it -> " in out and "[Step 3/15]" in out and "All finished." in out
+    assert len(executed) == 2
+
+    out = run(goal, "--execute", "--max-steps", "2")
+    assert len(executed) == 2 and "Stopped after 2 steps" in out
+
+    run(goal, "--execute", "--single-step")
+    assert len(executed) == 1
+
+    # Preview never executes
+    run(goal)
+    assert executed == []
+
+    # Compound remainders now run too, each through the instant layer
+    run("scroll down then scroll up", "--execute")
+    assert executed == ["Scroll down", "Scroll up"]

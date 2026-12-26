@@ -246,6 +246,7 @@ READ_ONLY_ACTIONS: set[ActionKind] = {
     ActionKind.ASK,
     ActionKind.DECLINE,
     ActionKind.STOP,
+    ActionKind.DONE,
 }
 
 

@@ -12,6 +12,7 @@ Combines Skyfall's two key speed + accuracy principles:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -27,6 +28,7 @@ from .types import (
     Config,
     ProposedAction,
     ScreenSnapshot,
+    StepRecord,
     UIElement,
 )
 
@@ -298,14 +300,24 @@ _QUESTION_START_RE = re.compile(
     r"where\s+(?:is|are|am|was|were)|"
     r"how\s+(?:many|much|do|does|is|are|long)|"
     r"is\s+(?:there|this|that|it)|are\s+there|"
-    r"do\s+you\s+see|can\s+you\s+(?:see|read|tell|describe|explain|summarize)|"
+    r"why\s+(?:is|are|did|do|does|was|were|would)|"
+    r"do\s+you\s+see|(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:see|read|tell|describe|explain|summarize)|"
     r"describe|explain|summarize|read\s+(?:this|the|what|my|aloud)|tell\s+me\s+(?:what|who|where|how|if|about))\b",
     re.IGNORECASE,
 )
 
 
+# Spoken lead-ins before the actual request ("Okay, can you ...", "Hey bloodDive, could you ...")
+_LEAD_IN_RE = re.compile(r"^(?:(?:hey|ok|okay|so|um|uh|well|blooddive|computer)\b[\s,.!]*)+", re.IGNORECASE)
+_POLITE_REQUEST_RE = re.compile(r"^(?:please|(?:can|could|would|will)\s+you)\b", re.IGNORECASE)
+
+
 def _is_screen_question(task: str) -> bool:
-    """True when `task` asks a read-only question about the screen rather than requesting a UI action."""
+    """True when `task` asks a read-only question about the screen rather than requesting a UI action.
+
+    A trailing `?` alone is weak evidence: Parakeet adds one to polite requests ("Can you optimize
+    this?"), so those only count as questions when they ask for perception ("Can you see ...").
+    """
     raw = (task or "").strip()
     if not raw:
         return False
@@ -314,11 +326,64 @@ def _is_screen_question(task: str) -> bool:
         return False
     if _ACTION_START_RE.match(norm):
         return False
-    if _QUESTION_START_RE.match(raw) or _QUESTION_START_RE.match(norm):
+    body = _LEAD_IN_RE.sub("", raw)
+    if _QUESTION_START_RE.match(body) or _QUESTION_START_RE.match(norm):
         return True
-    if raw.endswith("?") and not _ACTION_START_RE.match(norm):
-        return True
-    return False
+    return raw.endswith("?") and not _POLITE_REQUEST_RE.match(body)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Step Helpers
+# ---------------------------------------------------------------------------
+
+_TERMINAL_KINDS: frozenset[ActionKind] = frozenset({
+    ActionKind.ANSWER, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP,
+    ActionKind.DONE, ActionKind.POINT, ActionKind.HIGHLIGHT,
+})
+
+_QUOTED_RE = re.compile(r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
+_MULTI_STEP_CUE_RE = re.compile(
+    r"\s(?:and|then|after)\s|\b(?:open|launch|start|switch|go)\b.*\sinto\s", re.IGNORECASE
+)
+
+
+def _has_multi_step_cues(task: str) -> bool:
+    """True when `task` reads like several UI steps; quoted text to type is ignored."""
+    return _MULTI_STEP_CUE_RE.search(_QUOTED_RE.sub(" ", task or "")) is not None
+
+
+def screen_signature(snap: ScreenSnapshot) -> str:
+    """Fast screen fingerprint used to notice that an action changed nothing."""
+    key = (snap.hwnd, snap.window_title, len(snap.elements), [el.label for el in snap.elements[:10]])
+    return hashlib.sha1(repr(key).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _is_stuck(history: list[StepRecord], snap: ScreenSnapshot) -> bool:
+    """True when the last two steps repeated one action and the screen still looks the same."""
+    if len(history) < 2:
+        return False
+    a, b = history[-2:]
+    return (
+        (a.action_kind, a.description) == (b.action_kind, b.description)
+        and a.screen_sig == b.screen_sig == screen_signature(snap)
+    )
+
+
+def _format_history(history: list[StepRecord], limit: int = 5) -> str:
+    lines: list[str] = []
+    for rec in history[-limit:]:
+        where = f" in {rec.app_name}" if rec.app_name else ""
+        result = f" -> {rec.result[:80]}" if rec.result else ""
+        lines.append(f"{rec.step}. {rec.description[:80]}{where}{result}")
+    return "\n".join(lines)
+
+
+def _parse_done_flag(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -422,6 +487,7 @@ class DecisionCascade:
                         stage="instant",
                         confidence=1.0,
                         target_app=instant.text,
+                        remainder=instant.remainder,
                     )
                 return instant
 
@@ -460,7 +526,15 @@ class DecisionCascade:
         session_allowed_apps: Optional[set[str]] = None,
         allow_ocr: Optional[bool] = None,
         is_mcp_agent: bool = False,
+        history: Optional[list[StepRecord]] = None,
+        step_num: int = 1,
+        max_steps: Optional[int] = None,
     ) -> ProposedAction:
+        """Propose the next action for `raw_task`.
+
+        Pass `history` and `step_num > 1` to continue a multi-step goal: the instant layer is skipped
+        so the model judges the new screen against the goal and can report it done.
+        """
         t0 = time.perf_counter()
         if self.memory is not None:
             raw_task = self.memory.apply_aliases(raw_task)
@@ -471,22 +545,34 @@ class DecisionCascade:
         if check_session_control(task) == "stop":
             return ProposedAction(kind=ActionKind.STOP, description="Stop current task", stage="instant", confidence=1.0, latency_ms=(time.perf_counter() - t0) * 1000.0)
 
+        continuing = step_num > 1 or bool(history)
+        if history and _is_stuck(history, snap):
+            return ProposedAction(
+                kind=ActionKind.ASK,
+                description="Stopped: screen did not change",
+                stage="planner",
+                confidence=1.0,
+                text=f"I tried {history[-1].description!r} twice but the screen did not change. How should I continue with {task!r}?",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
         # --- Stage 1: Instant Skyfall Layer (< 1 ms, zero model!) ---
-        inst = self._try_instant_layer(task, snap, allow_ocr)
+        inst = None if continuing else self._try_instant_layer(task, snap, allow_ocr)
         if inst is not None:
+            inst.done = inst.kind in _TERMINAL_KINDS or not inst.remainder
             inst.latency_ms = (time.perf_counter() - t0) * 1000.0
             self._apply_safety(inst, snap, task, allowed, is_mcp_agent)
             return inst
 
         # --- Stage 2: Compact Fast Local NPU Model ---
         if self.model is not None:
-            action = self._decide_with_model(task, snap, allow_ocr)
+            action = self._decide_with_model(task, snap, allow_ocr, history=history, step_num=step_num, max_steps=max_steps)
             action.latency_ms = (time.perf_counter() - t0) * 1000.0
             self._apply_safety(action, snap, task, allowed, is_mcp_agent)
             return action
 
         # --- Offline Fallback (when --no-model) ---
-        el = _find_element_by_name(normalize_request(task), snap.elements)
+        el = None if continuing else _find_element_by_name(normalize_request(task), snap.elements)
         if el is not None:
             act = ProposedAction(kind=ActionKind.CLICK, description=f"Click {el.role} {el.label!r}", stage="instant", confidence=0.9, element=el, x=el.rect.cx, y=el.rect.cy, latency_ms=(time.perf_counter() - t0) * 1000.0)
             self._apply_safety(act, snap, task, allowed, is_mcp_agent)
@@ -594,9 +680,12 @@ class DecisionCascade:
         task: str,
         snap: ScreenSnapshot,
         allow_ocr: Optional[bool],
+        history: Optional[list[StepRecord]] = None,
+        step_num: int = 1,
+        max_steps: Optional[int] = None,
     ) -> ProposedAction:
         assert self.model is not None
-        if _is_screen_question(task):
+        if step_num <= 1 and not history and _is_screen_question(task):
             return self._answer_question_directly(task, snap)
         habits = self.memory.get_habit_counts(snap.app_name) if self.memory else None
         ranked = rank_candidates(snap.elements, task, limit=24, habit_counts=habits)
@@ -617,49 +706,59 @@ class DecisionCascade:
                 mem_section = "\n" + "\n".join(parts) + "\n"
 
         image, has_streamed, seen_meta = self._prepare_visual_delta(snap)
+        multi = self.config.enable_multi_step
 
         # Ultra-compact prompt (~220 tokens) for sub-500ms Hexagon HMX prefill!
+        click_point = '{"action":"click_point","x":0..1000,"y":0..1000} | '
         if image is not None:
-            sys_prompt = (
-                "Windows desktop agent with attached screenshot. Reply with ONLY ONE JSON object:\n"
-                '{"action":"click","id":"eN"} | {"action":"click_point","x":0..1000,"y":0..1000} | '
-                '{"action":"type","text":"...","id":"eN","submit":true} | '
-                '{"action":"press","keys":["ctrl","t"]} | {"action":"scroll","direction":"down"} | '
-                '{"action":"open_url","url":"https://..."} | {"action":"open_app","app":"Name"} | '
-                '{"action":"point","id":"eN"} | {"action":"remember","fact":"..."} | '
-                '{"action":"answer","text":"..."} | {"action":"ask","text":"..."}\n'
+            intro = "Windows desktop agent with attached screenshot. "
+            guidance = (
                 "Click a listed UIA control by id, OR click any visible non-UIA element using normalized "
                 "0..1000 coordinates on the attached screenshot, OR answer visual questions directly from the screenshot.\n"
-                f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
-                f"Controls:\n{controls_str}{mem_section}"
             )
         elif has_streamed:
-            sys_prompt = (
-                "Windows desktop agent. Use the live streamed screen history in context. Reply with ONLY ONE JSON object:\n"
-                '{"action":"click","id":"eN"} | {"action":"click_point","x":0..1000,"y":0..1000} | '
-                '{"action":"type","text":"...","id":"eN","submit":true} | '
-                '{"action":"press","keys":["ctrl","t"]} | {"action":"scroll","direction":"down"} | '
-                '{"action":"open_url","url":"https://..."} | {"action":"open_app","app":"Name"} | '
-                '{"action":"point","id":"eN"} | {"action":"remember","fact":"..."} | '
-                '{"action":"answer","text":"..."} | {"action":"ask","text":"..."}\n'
+            intro = "Windows desktop agent. Use the live streamed screen history in context. "
+            guidance = (
                 "Click a listed UIA control by id, OR click any visible non-UIA element using normalized "
                 "0..1000 coordinates on the latest streamed screen, OR answer visual/history questions directly from context.\n"
-                f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
-                f"Controls:\n{controls_str}{mem_section}"
             )
         else:
-            sys_prompt = (
-                "Windows desktop agent. Reply with ONLY ONE JSON object:\n"
-                '{"action":"click","id":"eN"} | {"action":"type","text":"...","id":"eN","submit":true} | '
-                '{"action":"press","keys":["ctrl","t"]} | {"action":"scroll","direction":"down"} | '
-                '{"action":"open_url","url":"https://..."} | {"action":"open_app","app":"Name"} | '
-                '{"action":"point","id":"eN"} | {"action":"remember","fact":"..."} | '
-                '{"action":"answer","text":"..."} | {"action":"ask","text":"..."}\n'
-                f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
-                f"Controls:\n{controls_str}{mem_section}"
+            intro = "Windows desktop agent. "
+            guidance = ""
+            click_point = ""
+
+        multi_schema = ""
+        multi_rules = ""
+        if multi:
+            multi_schema = ' | {"action":"done","text":"<what was accomplished>"}'
+            multi_rules = (
+                'Begin the object with "thought":"<brief reason>" and end it with "done":true|false. '
+                'Do ONE step now: set "done":false if more UI steps are still needed after this action. '
+                'If the goal is already complete on screen, use "action":"done".\n'
             )
 
-        raw = self._call_model_generate(sys_prompt, f"Request: {task}", max_tokens=64, image=image)
+        sys_prompt = (
+            f"{intro}Reply with ONLY ONE JSON object:\n"
+            f'{{"action":"click","id":"eN"}} | {click_point}'
+            '{"action":"type","text":"...","id":"eN","submit":true} | '
+            '{"action":"press","keys":["ctrl","t"]} | {"action":"scroll","direction":"down"} | '
+            '{"action":"open_url","url":"https://..."} | {"action":"open_app","app":"Name"} | '
+            '{"action":"point","id":"eN"} | {"action":"remember","fact":"..."} | '
+            f'{{"action":"answer","text":"..."}} | {{"action":"ask","text":"..."}}{multi_schema}\n'
+            f"{multi_rules}{guidance}"
+            f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
+            f"Controls:\n{controls_str}{mem_section}"
+        )
+
+        user_prompt = f"Request: {task}"
+        if multi:
+            limit = max_steps if max_steps is not None else self.config.max_steps_per_task
+            user_prompt = f"Goal: {task}\nStep {step_num}/{limit}"
+            if history:
+                user_prompt += "\nSteps so far:\n" + _format_history(history)
+
+        # Leave room for `thought` so the JSON object is never truncated mid-way
+        raw = self._call_model_generate(sys_prompt, user_prompt, max_tokens=112 if multi else 64, image=image)
         self._mark_model_frame_seen(snap, seen_meta)
         obj = _extract_json_object(raw)
         if obj is None:
@@ -668,7 +767,7 @@ class DecisionCascade:
                 return ProposedAction(kind=ActionKind.ANSWER, description="Model reply", stage="model", confidence=0.75, text=cleaned)
             return ProposedAction(kind=ActionKind.ASK, description="Could not parse model action", stage="model", confidence=0.2, text=f"I wasn't sure how to act on {task!r}.")
 
-        return self._resolve_json_action(obj, task, snap, allow_ocr)
+        return self._resolve_json_action(obj, task, snap, allow_ocr, step_num=step_num)
 
     def _resolve_json_action(
         self,
@@ -676,8 +775,30 @@ class DecisionCascade:
         task: str,
         snap: ScreenSnapshot,
         allow_ocr: Optional[bool],
+        step_num: int = 1,
+    ) -> ProposedAction:
+        """Map the model's JSON onto an action, then attach its `thought` and `done` state."""
+        action = self._map_json_action(obj, task, snap, allow_ocr)
+        action.thought = str(obj.get("thought") or "").strip()
+        if action.kind in _TERMINAL_KINDS or not self.config.enable_multi_step:
+            action.done = True
+        else:
+            explicit = _parse_done_flag(obj.get("done"))
+            # Without a verdict, re-observe multi-step goals but don't spend a turn verifying single clicks
+            action.done = explicit if explicit is not None else not (step_num > 1 or _has_multi_step_cues(task))
+        return action
+
+    def _map_json_action(
+        self,
+        obj: dict[str, Any],
+        task: str,
+        snap: ScreenSnapshot,
+        allow_ocr: Optional[bool],
     ) -> ProposedAction:
         act = str(obj.get("action") or "").strip().lower()
+
+        if act == "done":
+            return ProposedAction(kind=ActionKind.DONE, description="Goal complete", stage="model", confidence=0.95, text=str(obj.get("text") or "").strip() or "Completed.")
 
         if act in ("click", "double_click", "right_click", "point"):
             eid = str(obj.get("id") or "").strip("[] ")
@@ -835,8 +956,6 @@ class DecisionCascade:
             return ProposedAction(kind=ActionKind.DECLINE, description="Cannot fulfil on this screen", stage="model", confidence=0.85, text=str(obj.get("text") or f"Nothing on {snap.app_name or 'this screen'} fulfils {task!r}."))
 
         ask_txt = str(obj.get("text") or "").strip()
-        if task.strip().endswith("?") and (not ask_txt or ask_txt.lower() == task.strip().lower()):
-            return self._answer_question_directly(task, snap)
         return ProposedAction(kind=ActionKind.ASK, description="Clarification needed", stage="model", confidence=0.5, text=ask_txt or f"Could you clarify what you want me to do for {task!r}?")
 
     def _answer_question_directly(self, task: str, snap: ScreenSnapshot) -> ProposedAction:
@@ -946,6 +1065,7 @@ class DecisionCascade:
         dec = evaluate_safety(action, snap, task, self.config, allowed, is_mcp_agent=is_mcp_agent)
         if dec.blocked:
             action.kind = ActionKind.DECLINE
+            action.done = True
             action.description = dec.block_reason
             action.text = dec.block_reason
             action.needs_confirmation = False

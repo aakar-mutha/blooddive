@@ -137,7 +137,7 @@ class BloodQwen35Backend:
             "--backend", self.config.npu_backend,
             "--mtp",
             "--no-think",
-            "--max-tokens", "96",
+            "--max-tokens", "112",
             "--ctx", str(self.config.qwen35_ctx),
             "--kv-quant", "q8",
             "--temp", "0",
@@ -567,7 +567,7 @@ class BloodDory2Backend(BloodQwen35Backend):
             "--backend", self.config.npu_backend,
             "--loops", str(max(1, min(4, self.config.dory2_loops))),
             "--no-think",
-            "--max-tokens", "96",
+            "--max-tokens", "112",
             "--context", "4096",
             "--temp", "0",
             "--chat",
@@ -860,7 +860,7 @@ class BloodGemma4Backend(BloodQwen35Backend):
             "--model", str(model_dir),
             "--backend", self.config.npu_backend,
             "--no-think",
-            "--max-tokens", "96",
+            "--max-tokens", "112",
             "--ctx", str(self.config.qwen35_ctx),
             "--kv-quant", "q8",
             "--temp", "0",
@@ -868,6 +868,8 @@ class BloodGemma4Backend(BloodQwen35Backend):
         ]
         if self.supports_vision:
             cmd.append("--vision")
+            if self.config.gemma4_vision_tokens > 0:
+                cmd.extend(["--vision-tokens", str(self.config.gemma4_vision_tokens)])
         dsp = Path(self.config.dsp_dir)
         if dsp.exists():
             cmd.extend(["--dsp-dir", str(dsp)])

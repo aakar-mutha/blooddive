@@ -159,6 +159,11 @@ def is_escape_pressed() -> bool:
     return bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
 
 
+def settle_delay_ms(kind: ActionKind) -> int:
+    """How long the UI needs to settle after `kind` before the next multi-step observation."""
+    return 1600 if kind in (ActionKind.OPEN_APP, ActionKind.OPEN_URL) else 550
+
+
 def _send_inputs(items: list[INPUT]) -> None:
     if not items:
         return
@@ -403,7 +408,7 @@ class WindowsExecutor:
                     return ExecutionResult(True, f"Requested {entry.name} to close")
                 return ExecutionResult(False, f"Could not close {proc_name!r} safely")
 
-            if action.kind in (ActionKind.POINT, ActionKind.HIGHLIGHT, ActionKind.ANSWER, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP):
+            if action.kind in (ActionKind.POINT, ActionKind.HIGHLIGHT, ActionKind.ANSWER, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP, ActionKind.DONE):
                 return ExecutionResult(True, action.text or action.description)
 
             return ExecutionResult(False, f"Unhandled action kind: {action.kind}")

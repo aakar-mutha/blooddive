@@ -77,6 +77,7 @@ class ActionKind(str, Enum):
     ASK = "ask"
     DECLINE = "decline"
     STOP = "stop"
+    DONE = "done"                   # Multi-step goal verified complete on screen
 
 
 class AppPolicy(str, Enum):
@@ -212,6 +213,8 @@ class ProposedAction:
     target_app: str = ""            # App name / path or URL
     latency_ms: float = 0.0
     remainder: str = ""             # Remaining sub-task for compound requests
+    thought: str = ""               # Brief model reasoning before acting
+    done: bool = True               # False when the goal still needs further steps after this action
 
     def target_point(self) -> Optional[tuple[int, int]]:
         if self.x is not None and self.y is not None:
@@ -245,7 +248,25 @@ class ProposedAction:
             d["target_app"] = self.target_app
         if self.remainder:
             d["remainder"] = self.remainder
+        if self.thought:
+            d["thought"] = self.thought
+        if not self.done:
+            d["done"] = False
         return d
+
+
+@dataclass
+class StepRecord:
+    """One executed step of a multi-step goal, fed back to the model on the next step."""
+
+    step: int
+    action_kind: str
+    description: str
+    thought: str = ""
+    result: str = ""
+    app_name: str = ""
+    window_title: str = ""
+    screen_sig: str = ""            # `screen_signature` of the screen the action was decided on
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +301,7 @@ class Config:
     gemma4_model: str = DEFAULT_GEMMA4_MODEL_ID
     gemma4_local_dir: str = str(DEFAULT_GEMMA4_LOCAL_DIR)
     gemma4_exe: str = str(DEFAULT_GEMMA4_EXE)
+    gemma4_vision_tokens: int = 140         # Per-image soft token budget (`--vision-tokens`); 0 = engine default
     dsp_dir: str = str(DEFAULT_DSP_DIR)
 
     # Voice backend (blood-npu Parakeet fused HMX + 4x HVX NPU)
@@ -303,6 +325,7 @@ class Config:
     )
     confirm_routine_actions: bool = False
     confirm_app_switches: bool = False
+    enable_multi_step: bool = True          # Observe -> reason -> act -> verify until the goal is done
     max_steps_per_task: int = 15
     route_threshold: float = 0.70
     element_threshold: float = 0.75

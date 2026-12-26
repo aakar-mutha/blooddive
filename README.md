@@ -14,6 +14,7 @@ Tell Windows what to do by voice or text. `bloodDive` reads your live Windows UI
    - **Stage 1 — Instant Rules (< 1 ms, zero model):** Self-correction (`"open edge, actually open notepad"`), polite filler stripping, Windows shortcut keymap (`new tab`, `snap left`, `find "..."`, `scroll down`), Start Menu + UWP AppIndex, compound command splitting, exact UIA control match, and smart toggle-state checking (`"turn on Dark mode"` checks if it's already `on`).
    - **Stage 2 — Local Model Router:** Compact screen summary routed across 8 actions (`click`, `press`, `type`, `scroll`, `open`, `answer`, `decline`, `ask`).
    - **Stage 3 — Element Grounding + Order-Consistency Check + OCR / Vision:** Selects clickable UIA controls with deterministic FNV-1a shuffled-order consistency verification, falling back to on-device **Windows Native OCR (`Windows.Media.Ocr`)** and optional **Gemma 4 E2B QAT multimodal vision grounding**.
+   - **Multi-Step Loop:** With a model-planned goal, `bloodDive` observes, reasons (a one-line `thought`), acts, then re-reads the screen until the model reports `done`. It stops at `max_steps_per_task` (15), on `Esc`, or when the same action twice leaves the screen unchanged. Every step passes the safety checks below.
    - **Stage 4 — Human-in-the-Loop Safety:**
      - Strictly local-first (rejects non-loopback model URLs).
      - Per-app permission policy (`Ask / App` default, `Show Only` Skydive tutor mode, `Allow All`).
@@ -54,6 +55,8 @@ cd path\to\bloodDive
 .\blooddive.ps1 act "scroll down"
 .\blooddive.ps1 act "show me the Search button"
 .\blooddive.ps1 act "open notepad and type hello from bloodDive" --execute
+.\blooddive.ps1 act "use the profile work and go to google.com" --execute --max-steps 6
+.\blooddive.ps1 act "archive this email" --execute --single-step
 
 # 5. Record one spoken command via WinMM mic + Hexagon NPU Parakeet STT
 .\blooddive.ps1 voice --run

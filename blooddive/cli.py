@@ -10,13 +10,13 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from .cascade import DecisionCascade
-from .executor import WindowsExecutor
+from .cascade import DecisionCascade, screen_signature
+from .executor import WindowsExecutor, is_escape_pressed, settle_delay_ms
 from .memory import MemoryStore
 from .models import create_backend, download_gemma4, list_model_status
-from .safety import evaluate_safety
+from .safety import READ_ONLY_ACTIONS, SafetyDecision, evaluate_safety
 from .screen import UIAWalker, list_visible_windows, parse_tree_fixture
-from .types import ActionKind, AppPolicy, AuditLogger, Config
+from .types import ActionKind, AppPolicy, AuditLogger, Config, ProposedAction, StepRecord
 from .voice import ParakeetSTT, VoiceListener
 
 
@@ -31,6 +31,13 @@ Hyperlink "Inbox (12)" (40, 140, 120, 28)
 Hyperlink "Sent" (40, 180, 120, 28)
 Text "Subject: Q4 Hardware Ship Plan" (200, 150, 360, 28)
 """
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
 
 
 def _build_config(args: argparse.Namespace) -> Config:
@@ -51,6 +58,10 @@ def _build_config(args: argparse.Namespace) -> Config:
         cfg.enable_background_stream = False
     if getattr(args, "bg_stream", False):
         cfg.enable_background_stream = True
+    if getattr(args, "single_step", False) or getattr(args, "no_multi_step", False):
+        cfg.enable_multi_step = False
+    if getattr(args, "max_steps", None) is not None:
+        cfg.max_steps_per_task = args.max_steps
     cfg.validate()
     return cfg
 
@@ -86,53 +97,118 @@ def cmd_look(args: argparse.Namespace) -> int:
         walker.close()
 
 
+def _print_action(action: ProposedAction, dec: SafetyDecision, as_json: bool, step: int = 0, max_steps: int = 0) -> None:
+    """Print one proposal; `step > 0` adds the multi-step `[Step n/max]` prefix."""
+    if as_json:
+        out = action.to_dict()
+        if step:
+            out["step"] = step
+        out["safety"] = {
+            "blocked": dec.blocked,
+            "block_reason": dec.block_reason,
+            "needs_confirmation": dec.needs_confirmation,
+            "confirmation_reason": dec.confirmation_reason,
+        }
+        print(json.dumps(out, indent=2))
+        return
+
+    flag = " [CONFIRM]" if dec.needs_confirmation else (" [BLOCKED]" if dec.blocked else "")
+    thought = f"thought: {action.thought} -> " if action.thought else ""
+    prefix = f"[Step {step}/{max_steps}] {thought}" if step else ""
+    print(f"{prefix}[{action.stage} · {action.latency_ms:.1f} ms] {action.kind.value}{flag}: {action.description}")
+    if thought and not step:
+        print(f"  thought: {action.thought}")
+    if action.text:
+        print(f"  -> {action.text}")
+    if dec.confirmation_reason:
+        print(f"  safety: {dec.confirmation_reason}")
+
+
+def _settle(delay_ms: int) -> bool:
+    """Wait for the UI to settle; returns False as soon as the user presses Esc."""
+    deadline = time.monotonic() + delay_ms / 1000.0
+    while time.monotonic() < deadline:
+        if is_escape_pressed():
+            return False
+        time.sleep(0.03)
+    return True
+
+
 def cmd_act(args: argparse.Namespace) -> int:
     cfg = _build_config(args)
     if args.execute:
         cfg.policy = AppPolicy.ALLOW_ALL
+    # A fixture never changes, so there is nothing to re-observe after the first action
+    multi = bool(args.execute and cfg.enable_multi_step and not args.tree_file)
+    max_steps = cfg.max_steps_per_task if multi else 1
 
     walker = UIAWalker()
     backend = None
     try:
-        if args.tree_file:
-            snap = parse_tree_fixture(Path(args.tree_file).read_text(encoding="utf-8"))
-        else:
-            snap = walker.snapshot(use_cache=False)
-
         if not args.no_model:
             backend = create_backend(cfg)
 
         memory = MemoryStore(config=cfg)
         cascade = DecisionCascade(cfg, model=backend, memory=memory)
-        action = cascade.decide(args.task, snap, allow_ocr=not args.no_ocr)
-        dec = evaluate_safety(action, snap, args.task, cfg, set())
+        executor = WindowsExecutor(cfg)
+        audit = AuditLogger(cfg)
 
-        if args.json:
-            out = action.to_dict()
-            out["safety"] = {
-                "blocked": dec.blocked,
-                "block_reason": dec.block_reason,
-                "needs_confirmation": dec.needs_confirmation,
-                "confirmation_reason": dec.confirmation_reason,
-            }
-            print(json.dumps(out, indent=2))
-        else:
-            flag = " [CONFIRM]" if dec.needs_confirmation else (" [BLOCKED]" if dec.blocked else "")
-            print(f"[{action.stage} · {action.latency_ms:.1f} ms] {action.kind.value}{flag}: {action.description}")
-            if action.text:
-                print(f"  -> {action.text}")
-            if dec.confirmation_reason:
-                print(f"  safety: {dec.confirmation_reason}")
+        goal = args.task
+        goal_step = 1  # Restarts at 1 for a compound remainder so it can use the instant layer
+        history: list[StepRecord] = []
+        for step in range(1, max_steps + 1):
+            if args.tree_file:
+                snap = parse_tree_fixture(Path(args.tree_file).read_text(encoding="utf-8"))
+            else:
+                snap = walker.snapshot(use_cache=False)
 
-        if args.execute and not dec.blocked and action.kind not in (ActionKind.ANSWER, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP):
+            action = cascade.decide(
+                goal,
+                snap,
+                allow_ocr=not args.no_ocr,
+                history=history,
+                step_num=goal_step,
+                max_steps=goal_step + max_steps - step,
+            )
+            dec = evaluate_safety(action, snap, goal, cfg, set())
+            _print_action(action, dec, args.json, step=step if multi else 0, max_steps=max_steps)
+
+            if not args.execute or dec.blocked or action.kind in READ_ONLY_ACTIONS:
+                return 0
             if dec.needs_confirmation and not args.yes:
                 ans = input(f"Confirm risky action ({dec.confirmation_reason})? [y/N]: ").strip().lower()
                 if ans not in ("y", "yes"):
                     print("Cancelled.")
                     return 0
-            exec_res = WindowsExecutor(cfg).execute(action, snap=snap)
-            AuditLogger(cfg).record("cli_exec", task=args.task, app_name=snap.app_name, window_title=snap.window_title, action=action, status="ok" if exec_res.ok else "error")
+            exec_res = executor.execute(action, snap=snap)
+            audit.record("cli_exec", task=goal, app_name=snap.app_name, window_title=snap.window_title, action=action, status="ok" if exec_res.ok else "error")
             print(exec_res.message)
+
+            if not multi or not exec_res.ok or (action.done and not action.remainder):
+                return 0
+            if step == max_steps:
+                print(f"Stopped after {max_steps} steps without confirming the goal was complete.")
+                return 0
+
+            if action.remainder:
+                goal, goal_step, history = action.remainder, 1, []
+            else:
+                history.append(
+                    StepRecord(
+                        step=goal_step,
+                        action_kind=action.kind.value,
+                        description=action.description,
+                        thought=action.thought,
+                        result=exec_res.message,
+                        app_name=snap.app_name,
+                        window_title=snap.window_title,
+                        screen_sig=screen_signature(snap),
+                    )
+                )
+                goal_step += 1
+            if not _settle(settle_delay_ms(action.kind)):
+                print("Stopped (Esc).")
+                return 0
         return 0
     finally:
         if backend:
@@ -313,6 +389,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_app.add_argument("--no-vision", action="store_true", help="Disable multimodal screenshot attachment and vision grounding.")
     p_app.add_argument("--no-stream", action="store_true", help="Disable persistent KV delta streaming across turns.")
     p_app.add_argument("--bg-stream", action="store_true", help="Enable optional periodic background screen delta watcher.")
+    p_app.add_argument("--no-multi-step", action="store_true", help="Stop after one model-planned action instead of continuing until the goal is done.")
     p_app.set_defaults(func=cmd_app)
 
     # look
@@ -327,6 +404,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_act = sub.add_parser("act", help="Resolve one natural-language request (preview by default; --execute to act).")
     p_act.add_argument("task", help="Natural-language desktop request.")
     p_act.add_argument("--execute", action="store_true", help="Execute the proposed action on Windows.")
+    p_act.add_argument("--max-steps", type=_positive_int, default=None, metavar="N", help="Maximum steps with --execute (default: 15).")
+    p_act.add_argument("--single-step", action="store_true", help="With --execute, run exactly one action and stop.")
     p_act.add_argument("--yes", action="store_true", help="Skip interactive terminal confirmation prompt.")
     p_act.add_argument("--backend", choices=["qwen35", "dory2", "blood_http", "gemma4", "gemma4_hf"], default=None)
     p_act.add_argument("--npu-backend", choices=["tri", "cpu"], default=None)
