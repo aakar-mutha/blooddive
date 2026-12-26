@@ -77,6 +77,7 @@ class ActionKind(str, Enum):
     ASK = "ask"
     DECLINE = "decline"
     STOP = "stop"
+    WAIT = "wait"                   # Give a loading page or app a moment, then re-observe
     DONE = "done"                   # Multi-step goal verified complete on screen
 
 
@@ -215,6 +216,7 @@ class ProposedAction:
     remainder: str = ""             # Remaining sub-task for compound requests
     thought: str = ""               # Brief model reasoning before acting
     done: bool = True               # False when the goal still needs further steps after this action
+    tool_name: str = ""             # Native tool the model called, echoed in its `<|tool_response>`
 
     def target_point(self) -> Optional[tuple[int, int]]:
         if self.x is not None and self.y is not None:
@@ -252,6 +254,8 @@ class ProposedAction:
             d["thought"] = self.thought
         if not self.done:
             d["done"] = False
+        if self.tool_name:
+            d["tool_name"] = self.tool_name
         return d
 
 
@@ -267,6 +271,7 @@ class StepRecord:
     app_name: str = ""
     window_title: str = ""
     screen_sig: str = ""            # `screen_signature` of the screen the action was decided on
+    tool_name: str = ""             # `ProposedAction.tool_name`
 
 
 # ---------------------------------------------------------------------------

@@ -159,9 +159,14 @@ def is_escape_pressed() -> bool:
     return bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
 
 
-def settle_delay_ms(kind: ActionKind) -> int:
+def settle_delay_ms(kind: ActionKind, element: Optional[UIElement] = None) -> int:
     """How long the UI needs to settle after `kind` before the next multi-step observation."""
-    return 1600 if kind in (ActionKind.OPEN_APP, ActionKind.OPEN_URL) else 550
+    if kind in (ActionKind.OPEN_APP, ActionKind.OPEN_URL):
+        return 1800
+    if kind in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK) and element is not None:
+        if element.role in ("Hyperlink", "TabItem", "ListItem", "MenuItem"):
+            return 1600
+    return 700
 
 
 def _send_inputs(items: list[INPUT]) -> None:
@@ -317,6 +322,13 @@ class WindowsExecutor:
         flag = MOUSEEVENTF_HWHEEL if horiz else MOUSEEVENTF_WHEEL
         _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(mouseData=delta, dwFlags=flag))])
 
+    def _wait(self, seconds: int) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if is_escape_pressed():
+                raise UserTakeoverError("Stopped by Escape key.")
+            time.sleep(0.05)
+
     def execute(self, action: ProposedAction, snap: Optional[ScreenSnapshot] = None) -> ExecutionResult:
         """Execute a single approved ProposedAction on Windows."""
         hwnd = snap.hwnd if snap else 0
@@ -407,6 +419,11 @@ class WindowsExecutor:
                     )
                     return ExecutionResult(True, f"Requested {entry.name} to close")
                 return ExecutionResult(False, f"Could not close {proc_name!r} safely")
+
+            if action.kind == ActionKind.WAIT:
+                secs = max(1, min(3, action.amount or 2))
+                self._wait(secs)
+                return ExecutionResult(True, f"Waited {secs}s")
 
             if action.kind in (ActionKind.POINT, ActionKind.HIGHLIGHT, ActionKind.ANSWER, ActionKind.ASK, ActionKind.DECLINE, ActionKind.STOP, ActionKind.DONE):
                 return ExecutionResult(True, action.text or action.description)

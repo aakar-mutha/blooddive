@@ -262,8 +262,9 @@ def evaluate_safety(
     dec = SafetyDecision()
     app_low = (snap.app_name or "").lower().removesuffix(".exe")
 
-    # 1. Read-only / tutor / stop actions never click or type
-    if action.kind in READ_ONLY_ACTIONS:
+    # 1. Read-only / tutor / stop actions never click or type. WAIT is just as safe but isn't in
+    #    READ_ONLY_ACTIONS, whose members end the goal instead of continuing to the next step.
+    if action.kind in READ_ONLY_ACTIONS or action.kind == ActionKind.WAIT:
         return dec
 
     # 2. Hard blocks: UAC / secure desktop / password managers

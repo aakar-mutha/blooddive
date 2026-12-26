@@ -15,6 +15,7 @@ Tell Windows what to do by voice or text. `bloodDive` reads your live Windows UI
    - **Stage 2 — Local Model Router:** Compact screen summary routed across 8 actions (`click`, `press`, `type`, `scroll`, `open`, `answer`, `decline`, `ask`).
    - **Stage 3 — Element Grounding + Order-Consistency Check + OCR / Vision:** Selects clickable UIA controls with deterministic FNV-1a shuffled-order consistency verification, falling back to on-device **Windows Native OCR (`Windows.Media.Ocr`)** and optional **Gemma 4 E2B QAT multimodal vision grounding**.
    - **Multi-Step Loop:** With a model-planned goal, `bloodDive` observes, reasons (a one-line `thought`), acts, then re-reads the screen until the model reports `done`. It stops at `max_steps_per_task` (15), on `Esc`, or when the same action twice leaves the screen unchanged. Every step passes the safety checks below.
+   - **Native Gemma 4 Tool Calls (`blooddive/tools.py`):** With `gemma4.exe`, the model plans through its own `<|tool_call>` syntax instead of JSON (`click`, `click_point`, `type_text`, `press`, `scroll`, `open_url`, `open_app`, `wait`). The tools are declared once per KV state, and each result goes back as a `<|tool_response>` with a fresh screenshot, so the model checks the outcome before it continues or finishes.
    - **Stage 4 — Human-in-the-Loop Safety:**
      - Strictly local-first (rejects non-loopback model URLs).
      - Per-app permission policy (`Ask / App` default, `Show Only` Skydive tutor mode, `Allow All`).

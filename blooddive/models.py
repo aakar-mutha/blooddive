@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .capture import compute_vision_dims, rgb_frame_mad
+from .tools import TOOL_CALL_OPEN, ToolContextLost, build_gemma4_system_prompt, format_gemma_tool_response
 from .types import Config, is_loopback_url
 
 # Shared process-wide Hexagon VTCM lock so Parakeet fused `--backend npu` and LLM HMX prefill
@@ -54,6 +55,9 @@ def _parse_normalized_point(reply: str, width: int, height: int) -> Optional[tup
     return None
 
 
+_ENGINE_REFUSAL_RE = re.compile(r"FULL pos=\d+ ctx=\d+|ERR [a-z_]+")
+
+
 def _parse_pos_reply(reply: str) -> Optional[tuple[str, int, int]]:
     """Parse `OK pos=<int> ctx=<int>` or `FULL pos=<int> ctx=<int>` from qwen35 IPC."""
     m = re.search(r"\b(OK|FULL)\s+pos=(\d+)\s+ctx=(\d+)\b", reply or "")
@@ -71,6 +75,9 @@ class BloodQwen35Backend:
 
     supports_vision: bool = True
     supports_streaming_ingest: bool = True
+    supports_native_tools: bool = False
+    # True while the KV state ends in a tool call: only its response may follow, so nothing is ingested
+    awaiting_tool_response: bool = False
     exe_name: str = "qwen35.exe"
 
     def __init__(self, config: Config) -> None:
@@ -120,6 +127,13 @@ class BloodQwen35Backend:
         self.last_ingested_title = ""
         self.last_ingested_sha256 = ""
         self.last_ingested_rgb = b""
+
+    def _reset_locked(self) -> None:
+        self._send_cmd_locked("/reset", timeout_s=10.0)
+        self._clear_ctx_state()
+
+    def _ensure_system_locked(self) -> None:
+        """Hook for engines that keep a system turn at the start of their KV state."""
 
     def _start_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -319,11 +333,11 @@ class BloodQwen35Backend:
             self._lock.acquire()
 
         try:
-            if self._proc is None or self._proc.poll() is not None:
+            if self._proc is None or self._proc.poll() is not None or self.awaiting_tool_response:
                 return None
             if self.ctx_limit > 0 and self.ctx_pos >= int(self.ctx_limit * 0.78):
-                self._send_cmd_locked("/reset", timeout_s=10.0)
-                self._clear_ctx_state()
+                self._reset_locked()
+            self._ensure_system_locked()
 
             rgb_file = self._tmp_dir / f"ingest_{os.getpid()}.rgb"
             meta_file = self._tmp_dir / f"ingest_{os.getpid()}.txt"
@@ -334,8 +348,8 @@ class BloodQwen35Backend:
                 reply = self._send_cmd_locked(cmd, timeout_s=20.0)
                 parsed = self._parse_pos_reply(reply)
                 if (parsed is not None and parsed[0] == "FULL") or reply.startswith("FULL"):
-                    self._send_cmd_locked("/reset", timeout_s=10.0)
-                    self._clear_ctx_state()
+                    self._reset_locked()
+                    self._ensure_system_locked()
                     reply = self._send_cmd_locked(cmd, timeout_s=20.0)
                     parsed = self._parse_pos_reply(reply)
             finally:
@@ -385,11 +399,11 @@ class BloodQwen35Backend:
             self._lock.acquire()
 
         try:
-            if self._proc is None or self._proc.poll() is not None:
+            if self._proc is None or self._proc.poll() is not None or self.awaiting_tool_response:
                 return None
             if self.ctx_limit > 0 and self.ctx_pos >= int(self.ctx_limit * 0.78):
-                self._send_cmd_locked("/reset", timeout_s=10.0)
-                self._clear_ctx_state()
+                self._reset_locked()
+            self._ensure_system_locked()
 
             meta_file = self._tmp_dir / f"ingest_evt_{os.getpid()}.txt"
             meta_file.write_text(note, encoding="utf-8")
@@ -398,8 +412,8 @@ class BloodQwen35Backend:
                 reply = self._send_cmd_locked(cmd, timeout_s=15.0)
                 parsed = self._parse_pos_reply(reply)
                 if (parsed is not None and parsed[0] == "FULL") or reply.startswith("FULL"):
-                    self._send_cmd_locked("/reset", timeout_s=10.0)
-                    self._clear_ctx_state()
+                    self._reset_locked()
+                    self._ensure_system_locked()
                     reply = self._send_cmd_locked(cmd, timeout_s=15.0)
                     parsed = self._parse_pos_reply(reply)
             finally:
@@ -433,8 +447,9 @@ class BloodQwen35Backend:
             if self.ctx_limit > 0 and self.ctx_pos >= int(self.ctx_limit * 0.85):
                 do_reset = True
             if do_reset:
-                self._send_cmd_locked("/reset", timeout_s=10.0)
-                self._clear_ctx_state()
+                self._reset_locked()
+            if self.persistent_context:
+                self._ensure_system_locked()
 
             prompt_file = self._tmp_dir / f"turn_{os.getpid()}.txt"
             rgb_file: Optional[Path] = None
@@ -607,6 +622,7 @@ class BloodHttpBackend:
 
     supports_vision: bool = False
     supports_streaming_ingest: bool = False
+    supports_native_tools: bool = False
 
     def __init__(self, config: Config) -> None:
         if not is_loopback_url(config.blood_http_url):
@@ -689,6 +705,7 @@ class Gemma4E2BBackend:
 
     supports_vision: bool = True
     supports_streaming_ingest: bool = False
+    supports_native_tools: bool = False
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -834,12 +851,19 @@ class BloodGemma4Backend(BloodQwen35Backend):
 
     `gemma4.exe` speaks the same stdin/stdout protocol as `qwen35.exe`, so persistent KV delta
     streaming (`/ingest`, `/ingest_text`, `/image`, `/file`, `/status`, `/reset`) is inherited.
+
+    On top of that it speaks Gemma 4's native tool calling: `/system` loads the instructions and tool
+    declarations once per KV state, and `/tool_response` continues the model's turn after a tool ran.
     """
 
+    supports_native_tools: bool = True
     exe_name: str = "gemma4.exe"
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
+        self._system_prompt: str = build_gemma4_system_prompt(has_vision=self.supports_vision)
+        self._system_loaded: bool = False
+        self._system_pos: int = 0
         self.name = f"blood-gemma4-e2b ({config.npu_backend}" + (", vision" if self.supports_vision else "") + ")"
 
     def _start_locked(self) -> None:
@@ -860,7 +884,7 @@ class BloodGemma4Backend(BloodQwen35Backend):
             "--model", str(model_dir),
             "--backend", self.config.npu_backend,
             "--no-think",
-            "--max-tokens", "112",
+            "--max-tokens", "128",
             "--ctx", str(self.config.qwen35_ctx),
             "--kv-quant", "q8",
             "--temp", "0",
@@ -876,6 +900,149 @@ class BloodGemma4Backend(BloodQwen35Backend):
 
         # 2.3 GB of weights take longer to load than the 0.8B model's.
         self._spawn_locked(cmd, timeout_s=60.0)
+
+    def warmup(self) -> None:
+        with HEXAGON_NPU_LOCK, self._lock:
+            self._start_locked()
+            self._ensure_system_locked()
+
+    def _clear_ctx_state(self) -> None:
+        super()._clear_ctx_state()
+        self._system_loaded = False
+        self._system_pos = 0
+        self.awaiting_tool_response = False
+
+    def _ensure_system_locked(self) -> None:
+        """Prefill the system turn with its tool declarations unless the KV state already starts with it."""
+        if self._system_loaded:
+            return
+        sys_file = self._tmp_dir / f"system_{os.getpid()}.txt"
+        sys_file.write_text(self._system_prompt, encoding="utf-8", newline="\n")
+        try:
+            reply = self._send_cmd_locked(f"/system {sys_file}", timeout_s=30.0)
+        finally:
+            sys_file.unlink(missing_ok=True)
+        parsed = self._parse_pos_reply(reply)
+        if parsed is None or parsed[0] != "OK":
+            raise RuntimeError(
+                f"{self.exe_name} did not accept /system (reply {reply[:120]!r}); rebuild blood-npu/gemma4 with tool-call support"
+            )
+        # `/system` starts from an empty KV state, so whatever was tracked before it is gone
+        self._clear_ctx_state()
+        _, self.ctx_pos, ctx = parsed
+        if ctx > 0:
+            self.ctx_limit = ctx
+        self._system_pos = self.ctx_pos
+        self._system_loaded = True
+
+    def _nearly_full(self) -> bool:
+        return self.ctx_limit > 0 and self.ctx_pos >= int(self.ctx_limit * 0.85)
+
+    def _next_turn_resets(self) -> bool:
+        """True when a new user turn can't extend the current KV state.
+
+        That is when it is nearly full, when a tool call was abandoned halfway through the model's turn,
+        or when persistence is off and an earlier task is still in it.
+        """
+        return (
+            self._nearly_full()
+            or self.awaiting_tool_response
+            or (not self.persistent_context and self.ctx_pos > self._system_pos)
+        )
+
+    # A frame that the next turn is about to forget must be attached again.
+    def has_recent_frame(self, *args: Any, **kwargs: Any) -> bool:
+        return not self._next_turn_resets() and super().has_recent_frame(*args, **kwargs)
+
+    def has_same_frame(self, *args: Any, **kwargs: Any) -> bool:
+        return not self._next_turn_resets() and super().has_same_frame(*args, **kwargs)
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 48,
+        image: Optional[tuple[bytes, int, int]] = None,
+        reset: Optional[bool] = None,
+    ) -> str:
+        if self.awaiting_tool_response:
+            reset = True
+        return super().generate(system_prompt, user_prompt, max_tokens=max_tokens, image=image, reset=reset)
+
+    def _send_turn_locked(
+        self, image_cmd: str, text_cmd: str, text: str, image: Optional[tuple[bytes, int, int]]
+    ) -> Optional[str]:
+        """Send `text`, with `image` if usable, and return the raw reply, or None if the engine refused the turn."""
+        text_file = self._tmp_dir / f"tool_turn_{os.getpid()}.txt"
+        rgb_file = self._tmp_dir / f"tool_turn_{os.getpid()}.rgb"
+        rgb, w, h = image if image is not None else (b"", 0, 0)
+        has_image = self.supports_vision and w > 0 and h > 0 and len(rgb) == w * h * 3
+        try:
+            text_file.write_text(text, encoding="utf-8", newline="\n")
+            if has_image:
+                rgb_file.write_bytes(rgb)
+                reply = self._send_cmd_locked(f"{image_cmd} {w} {h} {rgb_file}|{text_file}", timeout_s=30.0)
+            else:
+                reply = self._send_cmd_locked(f"{text_cmd} {text_file}", timeout_s=30.0)
+        finally:
+            text_file.unlink(missing_ok=True)
+            rgb_file.unlink(missing_ok=True)
+
+        # Tool responses report `FULL pos=...` or `ERR no_call`; user turns only leave a note on stderr
+        if _ENGINE_REFUSAL_RE.fullmatch(reply) or (not reply and b"context is full" in self._stderr_buf):
+            return None
+        if not self._update_ctx_from_stderr():
+            self.ctx_pos += max(1, (len(text) + len(reply)) // 4) + (self.config.gemma4_vision_tokens if has_image else 0)
+        self.awaiting_tool_response = TOOL_CALL_OPEN in reply
+        return reply
+
+    def call_with_tools(
+        self,
+        user_prompt: str,
+        image: Optional[tuple[bytes, int, int]] = None,
+        max_tokens: int = 128,
+    ) -> str:
+        """Start a user turn and return the raw reply, with any `<|tool_call>...<tool_call|>` intact.
+
+        `max_tokens` is fixed at launch (`--max-tokens`); the argument mirrors `generate`.
+        """
+        with HEXAGON_NPU_LOCK, self._lock:
+            self._start_locked()
+            if self._system_loaded and self._next_turn_resets():
+                self._reset_locked()
+            self._ensure_system_locked()
+            reply = self._send_turn_locked("/image", "/file", user_prompt, image)
+            if reply is None:
+                self._reset_locked()
+                self._ensure_system_locked()
+                reply = self._send_turn_locked("/image", "/file", user_prompt, image)
+            if reply is None:
+                raise RuntimeError(f"The request does not fit in {self.exe_name}'s {self.ctx_limit}-token context")
+            return reply
+
+    def send_tool_response(
+        self,
+        tool_name: str,
+        response_fields: dict[str, Any],
+        image: Optional[tuple[bytes, int, int]] = None,
+        max_tokens: int = 128,
+    ) -> str:
+        """Continue the model's turn with a tool's result and return the raw next call or final answer.
+
+        Raises `ToolContextLost`, with the system turn freshly reloaded, when the pending call is gone (engine
+        restart, reset) or its response no longer fits. The caller knows the goal and must restate it.
+        """
+        with HEXAGON_NPU_LOCK, self._lock:
+            self._start_locked()
+            if self.awaiting_tool_response and not self._nearly_full():
+                body = format_gemma_tool_response(tool_name, response_fields)
+                reply = self._send_turn_locked("/tool_response", "/tool_response_text", body, image)
+                if reply is not None:
+                    return reply
+            if self._system_loaded:
+                self._reset_locked()
+            self._ensure_system_locked()
+            raise ToolContextLost(f"{self.exe_name} no longer holds the {tool_name!r} call")
 
     def ground_vision(
         self,

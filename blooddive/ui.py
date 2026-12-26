@@ -408,6 +408,7 @@ class BloodDiveApp:
             or self.config.enable_background_stream
             or self.backend is None
             or not getattr(self.backend, "supports_streaming_ingest", False)
+            or getattr(self.backend, "awaiting_tool_response", False)
         ):
             return
         if not hwnd or hwnd in self._own_hwnds or not rect.is_valid:
@@ -812,6 +813,7 @@ class BloodDiveApp:
                 app_name=snap.app_name,
                 window_title=snap.window_title,
                 screen_sig=screen_signature(snap),
+                tool_name=action.tool_name,
             )
         )
         meta = self._step_meta(f"{action.stage} · {action.latency_ms:.1f} ms", action)
@@ -827,7 +829,7 @@ class BloodDiveApp:
                 buttons=[("Stop (Esc)", self.stop_current, BG_CHIP)],
             )
             self._step_num += 1
-            self.root.after(settle_delay_ms(action.kind), lambda: self._continue_goal(session))
+            self.root.after(settle_delay_ms(action.kind, action.element), lambda: self._continue_goal(session))
             return
 
         if wants_more:

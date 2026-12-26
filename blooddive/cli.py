@@ -203,10 +203,11 @@ def cmd_act(args: argparse.Namespace) -> int:
                         app_name=snap.app_name,
                         window_title=snap.window_title,
                         screen_sig=screen_signature(snap),
+                        tool_name=action.tool_name,
                     )
                 )
                 goal_step += 1
-            if not _settle(settle_delay_ms(action.kind)):
+            if not _settle(settle_delay_ms(action.kind, action.element)):
                 print("Stopped (Esc).")
                 return 0
         return 0

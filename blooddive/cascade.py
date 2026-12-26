@@ -23,6 +23,7 @@ from .capture import OCR_CACHE, capture_rect_png, capture_rect_rgb_scaled
 from .grammar import check_session_control, normalize_request, normalize_spoken_url, parse_instant
 from .memory import MemoryStore
 from .safety import evaluate_safety
+from .tools import QUOTE, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, ToolContextLost, parse_gemma_tool_calls
 from .types import (
     ActionKind,
     Config,
@@ -343,7 +344,12 @@ _TERMINAL_KINDS: frozenset[ActionKind] = frozenset({
 
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
 _MULTI_STEP_CUE_RE = re.compile(
-    r"\s(?:and|then|after)\s|\b(?:open|launch|start|switch|go)\b.*\sinto\s", re.IGNORECASE
+    r"\s(?:and|then|after)\s"
+    r"|\b(?:open|launch|start|switch|go)\b.*\sinto\s"
+    r"|\b(?:use|open|click|go\s+to|switch\s+to)\b.+\bto\s+[a-z]{3,}\b"
+    r"|\b(?:search\s+for|find|look\s+for|check)\b.+\b(?:in|on)\s+[a-z0-9]"
+    r"|\b(?:optimize|edit|update|compose|fill\s+out|sign\s+in|log\s+in)\b",
+    re.IGNORECASE,
 )
 
 
@@ -591,13 +597,15 @@ class DecisionCascade:
         return False
 
     def _prepare_visual_delta(
-        self, snap: ScreenSnapshot
+        self, snap: ScreenSnapshot, force_fresh: bool = False
     ) -> tuple[Optional[tuple[bytes, int, int]], bool, Optional[tuple[str, bytes]]]:
         """Resolve whether to reuse persistent KV visual context or attach a fresh delta image.
 
         Returns `(image_tuple_or_None, has_streamed_context, seen_frame_meta_or_None)`.
+        When `force_fresh` is True (e.g. step 2+ of a multi-step goal right after acting),
+        always captures the current screen rather than trusting a pre-action cached frame.
         """
-        if self._has_recent_streamed_frame(snap, max_age_s=1.2):
+        if not force_fresh and self._has_recent_streamed_frame(snap, max_age_s=1.2):
             return (None, True, None)
 
         if not (
@@ -615,7 +623,7 @@ class DecisionCascade:
             return (None, False, None)
 
         same_fn = getattr(self.model, "has_same_frame", None)
-        if callable(same_fn):
+        if not force_fresh and callable(same_fn):
             try:
                 if same_fn(
                     snap.hwnd,
@@ -675,6 +683,146 @@ class DecisionCascade:
                 return self.model.generate(system_prompt, user_prompt, max_tokens=max_tokens)
         return self.model.generate(system_prompt, user_prompt, max_tokens=max_tokens)
 
+    def _ranked_controls(self, task: str, snap: ScreenSnapshot) -> str:
+        habits = self.memory.get_habit_counts(snap.app_name) if self.memory else None
+        return _format_controls(rank_candidates(snap.elements, task, limit=24, habit_counts=habits))
+
+    def _memory_section(self, task: str) -> str:
+        """Saved facts and recent actions relevant to `task`, or an empty string."""
+        if self.memory is None:
+            return ""
+        parts: list[str] = []
+        facts = self.memory.list_facts(query=task, limit=3)
+        if facts:
+            parts.append("Memory:\n" + "\n".join(f"- {f['content']}" for f in facts))
+        low_t = task.lower()
+        if any(w in low_t for w in ("again", "last", "previous", "before", "history", "recent", "remember")):
+            recent = self.memory.format_recent_context(limit=3)
+            if recent:
+                parts.append("Recent:\n" + recent)
+        return "\n" + "\n".join(parts) + "\n" if parts else ""
+
+    def _decide_with_native_tools(
+        self,
+        task: str,
+        snap: ScreenSnapshot,
+        allow_ocr: Optional[bool],
+        history: Optional[list[StepRecord]],
+        step_num: int,
+        max_steps: Optional[int],
+    ) -> ProposedAction:
+        """Plan the next step through the model's native tool calls.
+
+        Step 1 opens a user turn. Later steps answer the model's last tool call with the result and the
+        new screen, so it checks the outcome and either calls another tool or says that it is finished.
+        """
+        assert self.model is not None
+        model: Any = self.model
+        controls_str = self._ranked_controls(task, snap)
+        app, window = snap.app_name or "Desktop", snap.window_title or "(none)"
+        image, _, seen_meta = self._prepare_visual_delta(snap, force_fresh=step_num > 1 or bool(history))
+
+        raw: Optional[str] = None
+        if history and history[-1].tool_name:
+            # By now the request is far back in context: without a reminder E2B keeps acting after it is done
+            result = (
+                f"{history[-1].result or 'ok'}. The request was: {task}. "
+                "If the screen shows it is done, reply in plain text without calling a tool."
+            )
+            fields = {"app": app, "controls": controls_str, "result": result, "window": window}
+            try:
+                raw = model.send_tool_response(history[-1].tool_name, fields, image=image)
+            except ToolContextLost:
+                pass  # Restate the goal and its progress in a new turn below
+        if raw is None:
+            prompt = f"App: {app} | Window: {window}\nControls:\n{controls_str}\n{self._memory_section(task)}User request: {task}"
+            if history:
+                limit = max_steps if max_steps is not None else self.config.max_steps_per_task
+                prompt += f"\nStep {step_num}/{limit}. Steps so far:\n{_format_history(history)}"
+            raw = model.call_with_tools(prompt, image=image)
+        self._mark_model_frame_seen(snap, seen_meta)
+
+        thought, calls, plain = parse_gemma_tool_calls(raw)
+        if calls:
+            tname, targs = calls[0]
+            action = self._map_tool_call(tname, targs, task, snap, allow_ocr)
+            action.tool_name = tname
+            action.thought = thought
+            action.done = action.kind in _TERMINAL_KINDS or not self.config.enable_multi_step
+            return action
+
+        if history and not raw.strip():
+            # The model ended its turn at once: it sees nothing left to do
+            return ProposedAction(
+                kind=ActionKind.DONE,
+                description="Goal complete",
+                stage="model",
+                confidence=0.6,
+                text=f"No further steps needed. Last step: {history[-1].description}",
+            )
+        # The remains of a cut-off or garbled call must never pass for a final answer
+        if not plain or any(token in raw for token in (TOOL_CALL_OPEN, TOOL_CALL_CLOSE, QUOTE)):
+            return ProposedAction(
+                kind=ActionKind.ASK,
+                description="Could not parse model action",
+                stage="model",
+                confidence=0.2,
+                text=f"I stopped without a clear next step. Please check whether {task!r} is complete.",
+                thought=thought,
+            )
+        obj = _extract_json_object(plain)
+        if obj is not None and obj.get("action"):
+            return self._resolve_json_action(obj, task, snap, allow_ocr, step_num=step_num)
+        finished = step_num > 1
+        return ProposedAction(
+            kind=ActionKind.DONE if finished else ActionKind.ANSWER,
+            description="Goal complete" if finished else "Answer",
+            stage="model",
+            confidence=0.9,
+            text=plain,
+            thought=thought,
+        )
+
+    def _map_tool_call(
+        self,
+        tname: str,
+        targs: dict[str, Any],
+        task: str,
+        snap: ScreenSnapshot,
+        allow_ocr: Optional[bool],
+    ) -> ProposedAction:
+        """Map a native tool call onto an action, tolerating the argument slips small models make."""
+
+        def number(name: str, default: int) -> int:
+            try:
+                return int(float(targs.get(name) or default))
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        def refuse(description: str, text: str) -> ProposedAction:
+            return ProposedAction(kind=ActionKind.ASK, description=description, stage="model", confidence=0.3, text=text)
+
+        args = dict(targs)
+        if tname == "wait":
+            secs = max(1, min(3, number("seconds", 2)))
+            return ProposedAction(kind=ActionKind.WAIT, description=f"Wait {secs}s", stage="model", confidence=0.95, amount=secs)
+        if tname == "type_text":
+            eid = str(args.get("id") or "").strip("[] ")
+            if not str(args.get("text") or ""):
+                return refuse("No text to type", f"I wasn't sure what to type for {task!r}.")
+            # Typing into whatever has focus instead could put the text anywhere
+            if eid and snap.element_by_id(eid) is None:
+                return refuse("Target not found on screen", f"I couldn't find input {eid!r} on {snap.app_name or 'this screen'}.")
+            args["submit"] = _parse_done_flag(args.get("submit")) is True
+        elif tname == "scroll":
+            args["amount"] = number("amount", 4)
+        elif tname == "press" and isinstance(args.get("keys"), list):
+            args["keys"] = [part for k in args["keys"] for part in (str(k).split("+") if len(str(k)) > 1 else [str(k)])]
+        elif tname not in ("click", "click_point", "press", "open_url", "open_app"):
+            return refuse(f"Unknown tool {tname!r}", f"I tried an unavailable tool {tname!r} for {task!r}.")
+        args["action"] = "type" if tname == "type_text" else tname
+        return self._map_json_action(args, task, snap, allow_ocr)
+
     def _decide_with_model(
         self,
         task: str,
@@ -685,31 +833,17 @@ class DecisionCascade:
         max_steps: Optional[int] = None,
     ) -> ProposedAction:
         assert self.model is not None
+        if getattr(self.model, "supports_native_tools", False):
+            return self._decide_with_native_tools(task, snap, allow_ocr, history, step_num, max_steps)
         if step_num <= 1 and not history and _is_screen_question(task):
             return self._answer_question_directly(task, snap)
-        habits = self.memory.get_habit_counts(snap.app_name) if self.memory else None
-        ranked = rank_candidates(snap.elements, task, limit=24, habit_counts=habits)
-        controls_str = _format_controls(ranked)
+        controls_str = self._ranked_controls(task, snap)
+        mem_section = self._memory_section(task)
 
-        mem_section = ""
-        if self.memory is not None:
-            facts = self.memory.list_facts(query=task, limit=3)
-            parts: list[str] = []
-            if facts:
-                parts.append("Memory:\n" + "\n".join(f"- {f['content']}" for f in facts))
-            low_t = task.lower()
-            if any(w in low_t for w in ("again", "last", "previous", "before", "history", "recent", "remember")):
-                recent = self.memory.format_recent_context(limit=3)
-                if recent:
-                    parts.append("Recent:\n" + recent)
-            if parts:
-                mem_section = "\n" + "\n".join(parts) + "\n"
-
-        image, has_streamed, seen_meta = self._prepare_visual_delta(snap)
+        image, has_streamed, seen_meta = self._prepare_visual_delta(snap, force_fresh=step_num > 1)
         multi = self.config.enable_multi_step
 
-        # Ultra-compact prompt (~220 tokens) for sub-500ms Hexagon HMX prefill!
-        click_point = '{"action":"click_point","x":0..1000,"y":0..1000} | '
+        # Ultra-compact prompt (~240 tokens) with thought/done inline so models actually emit them!
         if image is not None:
             intro = "Windows desktop agent with attached screenshot. "
             guidance = (
@@ -725,30 +859,41 @@ class DecisionCascade:
         else:
             intro = "Windows desktop agent. "
             guidance = ""
-            click_point = ""
 
-        multi_schema = ""
-        multi_rules = ""
+        has_vision_ctx = image is not None or has_streamed
         if multi:
-            multi_schema = ' | {"action":"done","text":"<what was accomplished>"}'
-            multi_rules = (
-                'Begin the object with "thought":"<brief reason>" and end it with "done":true|false. '
-                'Do ONE step now: set "done":false if more UI steps are still needed after this action. '
-                'If the goal is already complete on screen, use "action":"done".\n'
+            cp = '{"thought":"...","action":"click_point","x":0..1000,"y":0..1000,"done":false} | ' if has_vision_ctx else ""
+            sys_prompt = (
+                f"{intro}Reply with ONLY ONE JSON object using these exact keys:\n"
+                f'{{"thought":"brief reason","action":"click","id":"eN","done":false}} | {cp}'
+                '{"thought":"...","action":"type","text":"full text","id":"eN","submit":false,"done":false} | '
+                '{"thought":"...","action":"press","keys":["ctrl","t"],"done":false} | '
+                '{"thought":"...","action":"scroll","direction":"down","done":false} | '
+                '{"thought":"...","action":"open_url","url":"https://...","done":false} | '
+                '{"thought":"...","action":"open_app","app":"Name","done":false} | '
+                '{"thought":"...","action":"done","text":"what was accomplished"} | '
+                '{"thought":"...","action":"answer","text":"..."} | {"thought":"...","action":"ask","text":"..."}\n'
+                "Rules: Do ONE next step toward Goal. Set done:false if more steps remain after this action; use action:done only when Goal is ALREADY complete on screen. "
+                "Never type an in-page search query into the browser 'Address and search bar' — use the site's own search box. "
+                "Only set submit:true if asked to search/send/submit; type the full requested text.\n"
+                f"{guidance}"
+                f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
+                f"Controls:\n{controls_str}{mem_section}"
             )
-
-        sys_prompt = (
-            f"{intro}Reply with ONLY ONE JSON object:\n"
-            f'{{"action":"click","id":"eN"}} | {click_point}'
-            '{"action":"type","text":"...","id":"eN","submit":true} | '
-            '{"action":"press","keys":["ctrl","t"]} | {"action":"scroll","direction":"down"} | '
-            '{"action":"open_url","url":"https://..."} | {"action":"open_app","app":"Name"} | '
-            '{"action":"point","id":"eN"} | {"action":"remember","fact":"..."} | '
-            f'{{"action":"answer","text":"..."}} | {{"action":"ask","text":"..."}}{multi_schema}\n'
-            f"{multi_rules}{guidance}"
-            f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
-            f"Controls:\n{controls_str}{mem_section}"
-        )
+        else:
+            cp = '{"action":"click_point","x":0..1000,"y":0..1000} | ' if has_vision_ctx else ""
+            sys_prompt = (
+                f"{intro}Reply with ONLY ONE JSON object:\n"
+                f'{{"action":"click","id":"eN"}} | {cp}'
+                '{"action":"type","text":"...","id":"eN","submit":true} | '
+                '{"action":"press","keys":["ctrl","t"]} | {"action":"scroll","direction":"down"} | '
+                '{"action":"open_url","url":"https://..."} | {"action":"open_app","app":"Name"} | '
+                '{"action":"point","id":"eN"} | {"action":"remember","fact":"..."} | '
+                '{"action":"answer","text":"..."} | {"action":"ask","text":"..."}\n'
+                f"{guidance}"
+                f"App: {snap.app_name or 'Desktop'} | Window: {snap.window_title or '(none)'}\n"
+                f"Controls:\n{controls_str}{mem_section}"
+            )
 
         user_prompt = f"Request: {task}"
         if multi:
@@ -784,8 +929,18 @@ class DecisionCascade:
             action.done = True
         else:
             explicit = _parse_done_flag(obj.get("done"))
-            # Without a verdict, re-observe multi-step goals but don't spend a turn verifying single clicks
-            action.done = explicit if explicit is not None else not (step_num > 1 or _has_multi_step_cues(task))
+            is_multi_goal = step_num > 1 or _has_multi_step_cues(task)
+            # If step 1 of an obvious multi-step goal only performed a navigation/app/tab switch,
+            # always re-observe the resulting screen even if the model optimistically set done=true.
+            is_nav_step = action.kind in (ActionKind.OPEN_APP, ActionKind.OPEN_URL) or (
+                action.kind == ActionKind.CLICK
+                and action.element is not None
+                and action.element.role in ("Hyperlink", "TabItem", "ListItem", "MenuItem")
+            )
+            if step_num == 1 and _has_multi_step_cues(task) and is_nav_step:
+                action.done = False
+            else:
+                action.done = explicit if explicit is not None else not is_multi_goal
         return action
 
     def _map_json_action(
@@ -1013,6 +1168,8 @@ class DecisionCascade:
             self.config.enable_vision_fallback
             and self.model is not None
             and getattr(self.model, "supports_vision", False)
+            # A grounding turn would cut into the pending tool call, whose response must come next
+            and not getattr(self.model, "awaiting_tool_response", False)
             and snap.hwnd > 1
             and snap.window_rect.is_valid
         ):
