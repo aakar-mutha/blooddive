@@ -1,0 +1,15 @@
+# Local runtime state, SQLite memory, audit logs, and user config
+.blooddive/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
