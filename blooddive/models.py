@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .capture import compute_vision_dims, rgb_frame_mad
+from .decider import ScoredToken, parse_score_reply
 from .tools import TOOL_CALL_OPEN, ToolContextLost, build_gemma4_system_prompt, format_gemma_tool_response
 from .types import Config, is_loopback_url
 
@@ -76,6 +77,7 @@ class BloodQwen35Backend:
     supports_vision: bool = True
     supports_streaming_ingest: bool = True
     supports_native_tools: bool = False
+    supports_decision_scoring: bool = True
     # True while the KV state ends in a tool call: only its response may follow, so nothing is ingested
     awaiting_tool_response: bool = False
     exe_name: str = "qwen35.exe"
@@ -432,6 +434,36 @@ class BloodQwen35Backend:
         finally:
             self._lock.release()
             HEXAGON_NPU_LOCK.release()
+
+    def score_prompt(
+        self,
+        prompt: str,
+        image: Optional[tuple[bytes, int, int]] = None,
+    ) -> list[ScoredToken]:
+        """Single-pass next-token logit scoring via warm `/score_file` or `/score_image` IPC."""
+        with HEXAGON_NPU_LOCK, self._lock:
+            self._start_locked()
+            prompt_file = self._tmp_dir / f"score_{os.getpid()}.txt"
+            rgb_file: Optional[Path] = None
+            prompt_file.write_text(prompt.strip(), encoding="utf-8", newline="\n")
+            try:
+                if image is not None and self.supports_vision:
+                    rgb_bytes, w, h = image
+                    if w > 0 and h > 0 and len(rgb_bytes) == w * h * 3:
+                        rgb_file = self._tmp_dir / f"score_{os.getpid()}.rgb"
+                        rgb_file.write_bytes(rgb_bytes)
+                        reply = self._send_cmd_locked(f"/score_image {w} {h} {rgb_file}|{prompt_file}", timeout_s=30.0)
+                    else:
+                        reply = self._send_cmd_locked(f"/score_file {prompt_file}", timeout_s=30.0)
+                else:
+                    reply = self._send_cmd_locked(f"/score_file {prompt_file}", timeout_s=30.0)
+            finally:
+                prompt_file.unlink(missing_ok=True)
+                if rgb_file is not None:
+                    rgb_file.unlink(missing_ok=True)
+            # `/score_file` and `/score_image` clear engine KV state after emitting logits.
+            self._clear_ctx_state()
+            return parse_score_reply(reply)
 
     def generate(
         self,
@@ -1163,3 +1195,23 @@ def create_backend(config: Config):
     if config.model_backend == "gemma4_hf":
         return Gemma4E2BBackend(config)
     raise ValueError(f"Unknown model backend: {config.model_backend!r}")
+
+
+def create_escalation_backend(config: Config):
+    """Instantiate an optional lazy secondary decider for low-confidence escalation."""
+    choice = getattr(config, "decision_escalation_backend", "none")
+    if not choice or choice == "none" or choice == config.model_backend:
+        return None
+    from dataclasses import replace
+
+    if choice == "dory2":
+        esc_cfg = replace(
+            config,
+            model_backend="dory2",
+            dory2_loops=max(1, min(4, int(getattr(config, "decision_escalation_loops", 4)))),
+        )
+        return BloodDory2Backend(esc_cfg)
+    if choice == "gemma4" and Path(config.gemma4_exe).exists():
+        esc_cfg = replace(config, model_backend="gemma4")
+        return BloodGemma4Backend(esc_cfg)
+    return None

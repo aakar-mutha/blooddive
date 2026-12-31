@@ -13,7 +13,7 @@ from typing import Optional
 from .cascade import DecisionCascade, screen_signature
 from .executor import WindowsExecutor, is_escape_pressed, settle_delay_ms
 from .memory import MemoryStore
-from .models import create_backend, download_gemma4, list_model_status
+from .models import create_backend, create_escalation_backend, download_gemma4, list_model_status
 from .safety import READ_ONLY_ACTIONS, SafetyDecision, evaluate_safety
 from .screen import UIAWalker, list_visible_windows, parse_tree_fixture
 from .types import ActionKind, AppPolicy, AuditLogger, Config, ProposedAction, StepRecord
@@ -62,6 +62,17 @@ def _build_config(args: argparse.Namespace) -> Config:
         cfg.enable_multi_step = False
     if getattr(args, "max_steps", None) is not None:
         cfg.max_steps_per_task = args.max_steps
+    if getattr(args, "no_decision_readout", False):
+        cfg.enable_decision_readout = False
+    if getattr(args, "decision_readout", False):
+        cfg.enable_decision_readout = True
+        cfg.force_decision_readout = True
+    if getattr(args, "escalate", None) is not None:
+        cfg.decision_escalation_backend = args.escalate
+    if getattr(args, "escalate_loops", None) is not None:
+        cfg.decision_escalation_loops = int(args.escalate_loops)
+    if getattr(args, "decision_threshold", None) is not None:
+        cfg.decision_confidence_threshold = float(args.decision_threshold)
     cfg.validate()
     return cfg
 
@@ -144,12 +155,14 @@ def cmd_act(args: argparse.Namespace) -> int:
 
     walker = UIAWalker()
     backend = None
+    escalator = None
     try:
         if not args.no_model:
             backend = create_backend(cfg)
+            escalator = create_escalation_backend(cfg)
 
         memory = MemoryStore(config=cfg)
-        cascade = DecisionCascade(cfg, model=backend, memory=memory)
+        cascade = DecisionCascade(cfg, model=backend, memory=memory, escalator=escalator)
         executor = WindowsExecutor(cfg)
         audit = AuditLogger(cfg)
 
@@ -212,6 +225,8 @@ def cmd_act(args: argparse.Namespace) -> int:
                 return 0
         return 0
     finally:
+        if escalator:
+            escalator.close()
         if backend:
             backend.close()
         walker.close()
@@ -345,11 +360,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if args.live_npu:
         print(f"\nWarming up {cfg.model_backend} ({cfg.npu_backend})...")
         backend = create_backend(cfg)
+        escalator = create_escalation_backend(cfg)
         t0 = time.perf_counter()
         if hasattr(backend, "warmup"):
             backend.warmup()
         print(f"Warmup: {(time.perf_counter() - t0) * 1000.0:.0f} ms")
-        cascade_live = DecisionCascade(cfg, model=backend)
+        cascade_live = DecisionCascade(cfg, model=backend, escalator=escalator)
         npu_cases = [
             ("pass this message on to someone", ActionKind.CLICK, False, "Forward"),
             ("delete this email", ActionKind.CLICK, True, "Delete"),
@@ -369,6 +385,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 f"confirm={str(a.needs_confirmation):5s} ({a.latency_ms:6.1f} ms) :: {a.description}"
             )
         print(f"Live NPU layer: {npu_passed}/{len(npu_cases)} passed | median {statistics.median(npu_times):.1f} ms")
+        if escalator:
+            escalator.close()
         backend.close()
     return 0
 
@@ -391,6 +409,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_app.add_argument("--no-stream", action="store_true", help="Disable persistent KV delta streaming across turns.")
     p_app.add_argument("--bg-stream", action="store_true", help="Enable optional periodic background screen delta watcher.")
     p_app.add_argument("--no-multi-step", action="store_true", help="Stop after one model-planned action instead of continuing until the goal is done.")
+    p_app.add_argument("--decision-readout", action="store_true", help="Force single-pass logit decision readout (even on gemma4).")
+    p_app.add_argument("--no-decision-readout", action="store_true", help="Disable single-pass logit decision readout.")
+    p_app.add_argument("--escalate", choices=["none", "dory2", "gemma4"], default=None, help="Secondary decider for low-confidence steps.")
+    p_app.add_argument("--escalate-loops", type=int, choices=[1, 2, 3, 4], default=None)
+    p_app.add_argument("--decision-threshold", type=float, default=None)
     p_app.set_defaults(func=cmd_app)
 
     # look
@@ -417,6 +440,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_act.add_argument("--no-ocr", action="store_true")
     p_act.add_argument("--no-vision", action="store_true", help="Disable multimodal screenshot attachment and vision grounding.")
     p_act.add_argument("--no-stream", action="store_true", help="Disable persistent context / streaming mode.")
+    p_act.add_argument("--decision-readout", action="store_true", help="Force single-pass logit decision readout (even on gemma4).")
+    p_act.add_argument("--no-decision-readout", action="store_true", help="Disable single-pass logit decision readout (use generative JSON/tools).")
+    p_act.add_argument("--escalate", choices=["none", "dory2", "gemma4"], default=None, help="Secondary decider for low-confidence steps.")
+    p_act.add_argument("--escalate-loops", type=int, choices=[1, 2, 3, 4], default=None, help="Dory2.0-4B loop depth on escalated steps (default: 4).")
+    p_act.add_argument("--decision-threshold", type=float, default=None, help="Escalate when primary top-1 probability < threshold (default: 0.50).")
     p_act.add_argument("--json", action="store_true")
     p_act.set_defaults(func=cmd_act)
 
@@ -458,6 +486,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_bench.add_argument("--loops", type=int, choices=[1, 2, 3, 4], default=None)
     p_bench.add_argument("--no-vision", action="store_true", help="Disable multimodal screenshot attachment and vision grounding.")
     p_bench.add_argument("--no-stream", action="store_true", help="Disable persistent context / streaming mode.")
+    p_bench.add_argument("--decision-readout", action="store_true", help="Force single-pass logit decision readout.")
+    p_bench.add_argument("--no-decision-readout", action="store_true", help="Disable single-pass logit decision readout.")
+    p_bench.add_argument("--escalate", choices=["none", "dory2", "gemma4"], default=None, help="Secondary decider for low-confidence steps.")
+    p_bench.add_argument("--escalate-loops", type=int, choices=[1, 2, 3, 4], default=None)
+    p_bench.add_argument("--decision-threshold", type=float, default=None)
     p_bench.set_defaults(func=cmd_bench)
 
     args = parser.parse_args(argv)

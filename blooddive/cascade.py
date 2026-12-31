@@ -407,10 +407,13 @@ class DecisionCascade:
         config: Config,
         model: Optional[ModelBackend] = None,
         memory: Optional[MemoryStore] = None,
+        escalator: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.model = model
         self.memory = memory
+        self.escalator = escalator
+        self._active_plan: Optional[tuple[str, list[str], int]] = None
 
     def _try_memory_command(self, task: str) -> Optional[ProposedAction]:
         if self.memory is None:
@@ -826,6 +829,93 @@ class DecisionCascade:
         args["action"] = "type" if tname == "type_text" else tname
         return self._map_json_action(args, task, snap, allow_ocr)
 
+    def _should_use_decision_readout(self) -> bool:
+        if self.model is None or not getattr(self.config, "enable_decision_readout", False):
+            return False
+        if not getattr(self.model, "supports_decision_scoring", False):
+            return False
+        if getattr(self.model, "supports_native_tools", False) and not getattr(self.config, "force_decision_readout", False):
+            return False
+        return True
+
+    def _decide_with_readout(
+        self,
+        task: str,
+        snap: ScreenSnapshot,
+        allow_ocr: Optional[bool],
+        history: Optional[list[StepRecord]],
+        step_num: int,
+    ) -> ProposedAction:
+        from .decider import DecisionReadoutEngine
+
+        habits = self.memory.get_habit_counts(snap.app_name) if self.memory else None
+        # Reuse cached Step-1 plan & cursor across steps of the same multi-step goal; clear on new step 1.
+        cached_plan: Optional[list[str]] = None
+        cached_cursor: int = 0
+        if step_num <= 1 and not history:
+            self._active_plan = None
+        elif self._active_plan is not None and self._active_plan[0] == task:
+            cached_plan = self._active_plan[1]
+            cached_cursor = self._active_plan[2]
+
+        engine = DecisionReadoutEngine(self.model, self.config, escalator=self.escalator)
+        action, new_plan, new_cursor = engine.decide_step(
+            task,
+            snap,
+            history=history,
+            step_num=step_num,
+            habit_counts=habits,
+            image=None,  # UIA text-first fast path; OCR/vision runs on fallback when confidence is low
+            multi_step=self.config.enable_multi_step,
+            plan=cached_plan,
+            plan_cursor=cached_cursor,
+        )
+        if new_plan and len(new_plan) >= 2:
+            self._active_plan = (task, new_plan, new_cursor)
+        if action.kind in _TERMINAL_KINDS:
+            self._active_plan = None
+
+        # Normalize OPEN_APP / OPEN_URL through bloodDive's APP_INDEX & URL helper
+        if action.kind == ActionKind.OPEN_APP and action.target_app:
+            app_name = action.target_app
+            maybe_url = normalize_spoken_url(app_name)
+            if maybe_url is not None:
+                action.kind = ActionKind.OPEN_URL
+                action.target_app = maybe_url
+                action.text = ""
+                action.description = f"Open {maybe_url}"
+            else:
+                entry = APP_INDEX.resolve(app_name)
+                if entry is not None:
+                    action.target_app = entry.name
+                    action.text = entry.launch
+                    action.description = f"Open {entry.name}"
+                else:
+                    on_screen = _find_element_by_name(app_name, snap.elements)
+                    if on_screen is not None:
+                        action.kind = ActionKind.CLICK
+                        action.element = on_screen
+                        action.x = on_screen.rect.cx
+                        action.y = on_screen.rect.cy
+                        action.description = f"Click {on_screen.role} {on_screen.label!r}"
+        elif action.kind == ActionKind.OPEN_URL and action.target_app:
+            norm_url = normalize_spoken_url(action.target_app) or action.target_app
+            if norm_url and not norm_url.lower().startswith(("http://", "https://")):
+                norm_url = "https://" + norm_url
+            action.target_app = norm_url
+            action.description = f"Open {norm_url}"
+        elif action.kind == ActionKind.ASK and action.description == "Target not found on screen":
+            # Only attempt OCR / vision grounding if we have a real live window
+            grounded = self._ground_non_uia(task, snap, allow_ocr)
+            if grounded is not None:
+                return grounded
+
+        # When a multi-step plan is active, always re-observe after acting so Step N+1 can pick
+        # the next subgoal or verify DONE via the decision model (no static regex routing!).
+        if action.kind not in _TERMINAL_KINDS and self.config.enable_multi_step and new_plan:
+            action.done = False
+        return action
+
     def _decide_with_model(
         self,
         task: str,
@@ -836,6 +926,10 @@ class DecisionCascade:
         max_steps: Optional[int] = None,
     ) -> ProposedAction:
         assert self.model is not None
+        if self._should_use_decision_readout():
+            if step_num <= 1 and not history and _is_screen_question(task):
+                return self._answer_question_directly(task, snap)
+            return self._decide_with_readout(task, snap, allow_ocr, history, step_num)
         if getattr(self.model, "supports_native_tools", False):
             return self._decide_with_native_tools(task, snap, allow_ocr, history, step_num, max_steps)
         if step_num <= 1 and not history and _is_screen_question(task):

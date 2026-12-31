@@ -26,7 +26,7 @@ from .cascade import DecisionCascade, screen_signature
 from .executor import WindowsExecutor, is_escape_pressed, settle_delay_ms
 from .grammar import check_session_control, is_ignorable_voice_fragment
 from .memory import MemoryStore
-from .models import create_backend
+from .models import create_backend, create_escalation_backend
 from .overlay import ScreenOverlay, apply_window_exstyles
 from .safety import SafetyDecision, evaluate_safety
 from .screen import SECURE_PROCESSES, UIAWalker, enable_dpi_awareness, get_foreground_info
@@ -124,6 +124,7 @@ class BloodDiveApp:
 
         # Local NPU inference backend (lazy-warmed on background thread)
         self.backend = None
+        self.escalator = None
         self.screen_stream: Optional[ScreenStreamWatcher] = None
         self._delta_lock = threading.Lock()
         self._delta_inflight = threading.Lock()
@@ -335,7 +336,9 @@ class BloodDiveApp:
             if hasattr(backend, "warmup"):
                 backend.warmup()
             self.backend = backend
+            self.escalator = create_escalation_backend(self.config)
             self.cascade.model = backend
+            self.cascade.escalator = self.escalator
             if (
                 self.config.enable_persistent_stream
                 and self.config.enable_background_stream
@@ -914,6 +917,8 @@ class BloodDiveApp:
         if self.voice:
             self.voice.stop()
         self.stt.close()
+        if self.escalator:
+            self.escalator.close()
         if self.backend:
             self.backend.close()
         self.walker.close()

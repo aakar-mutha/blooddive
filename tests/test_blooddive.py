@@ -1974,3 +1974,209 @@ def test_wait_action_execution_and_safety(monkeypatch):
     wait = ProposedAction(kind=ActionKind.WAIT, description="Wait 2s", amount=2)
     dec = evaluate_safety(wait, snap, "delete this email", Config(confirm_routine_actions=True), set())
     assert not (dec.blocked or dec.needs_confirmation or dec.needs_app_approval)
+
+
+# ---------------------------------------------------------------------------
+# 11. Confidence-Gated Single-Pass Decision Readout
+# ---------------------------------------------------------------------------
+
+def test_parse_score_reply_and_escapes():
+    from blooddive.decider import parse_score_reply
+
+    raw = (
+        "SCORE 1 33 23.4655 0.7210 'B'\n"
+        "SCORE 2 107 20.1000 0.1400 '\\n'\n"
+        "SCORE 3 39 19.0500 0.0500 '\\''\n"
+        "SCORE 4 92 18.0000 0.0100 '\\\\'\n"
+    )
+    parsed = parse_score_reply(raw)
+    assert len(parsed) == 4
+    assert parsed[0].token == "B" and parsed[0].token_id == 33 and abs(parsed[0].prob - 0.721) < 1e-6
+    assert parsed[1].token == "\n"
+    assert parsed[2].token == "'"
+    assert parsed[3].token == "\\"
+
+
+def test_decision_readout_click_abstain_confirm_and_escalation():
+    from blooddive.decider import ScoredToken
+
+    class FakeScoringBackend:
+        supports_vision = False
+        supports_native_tools = False
+        supports_decision_scoring = True
+
+        def __init__(self, name: str, score_batches: list[list[ScoredToken]], gen_replies: list[str] | None = None):
+            self.name = name
+            self._scores = list(score_batches)
+            self._gens = list(gen_replies or [])
+            self.score_prompts: list[str] = []
+
+        def score_prompt(self, prompt: str, image=None):
+            self.score_prompts.append(prompt)
+            return self._scores.pop(0)
+
+        def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 48, image=None) -> str:
+            return self._gens.pop(0) if self._gens else "{}"
+
+        def ground_vision(self, *args, **kwargs):
+            return None
+
+    snap = parse_tree_fixture(FIXTURE_MAIL, app_name="outlook", window_title="Inbox")
+    # Disable e3 (Forward) to verify deterministic disabled-control filtering
+    snap.element_by_id("e3").is_enabled = False  # type: ignore[union-attr]
+
+    # 1. High-confidence single-pass click (needs_plan=N) -> 0 planner calls, 0 escalations
+    primary = FakeScoringBackend(
+        "qwen35-fake",
+        [
+            [ScoredToken("N", 45, 22.5, 0.90), ScoredToken("Y", 56, 19.0, 0.04)],  # needs_plan -> NO
+            [ScoredToken("A", 32, 22.0, 0.91), ScoredToken("B", 33, 19.0, 0.05)],  # route -> click
+            [ScoredToken("A", 32, 21.5, 0.88), ScoredToken("B", 33, 18.0, 0.04)],  # top-ranked control A -> Archive (e2)
+        ],
+    )
+    escalator = FakeScoringBackend("dory2-fake", [])
+    cfg = Config(enable_decision_readout=True, decision_confidence_threshold=0.50, decision_confirm_threshold=0.70)
+    act = DecisionCascade(cfg, model=primary, escalator=escalator).decide("archive this message", snap, allow_ocr=False)
+    assert act.kind == ActionKind.CLICK and act.stage == "decision"
+    assert act.element is not None and act.element.label == "Archive"
+    assert abs(act.confidence - 0.88) < 1e-4
+    assert len(escalator.score_prompts) == 0
+    # Disabled control Forward must NOT appear in control selector options
+    assert "Forward" not in primary.score_prompts[2]
+
+    # 2. Low-confidence primary click WITHOUT escalator -> abstains cleanly instead of misclicking
+    low_primary = FakeScoringBackend(
+        "qwen35-fake",
+        [
+            [ScoredToken("N", 45, 22.0, 0.88)],  # needs_plan -> NO
+            [ScoredToken("A", 32, 20.0, 0.80)],  # route -> click
+            [ScoredToken("A", 32, 14.0, 0.22), ScoredToken("0", 15, 13.8, 0.19)],  # uncertain control (<0.45)
+        ],
+    )
+    act_abstain = DecisionCascade(cfg, model=low_primary).decide("export as pdf", snap, allow_ocr=False)
+    assert act_abstain.kind == ActionKind.ASK and act_abstain.stage == "decision"
+
+    # 3. Low-confidence primary WITH escalator -> escalates ONLY the uncertain query and rescues!
+    low_primary2 = FakeScoringBackend(
+        "qwen35-fake",
+        [
+            [ScoredToken("N", 45, 22.0, 0.88)],  # needs_plan -> NO
+            [ScoredToken("E", 36, 17.0, 0.41), ScoredToken("A", 32, 16.5, 0.25)],  # low-conf route -> escalate!
+            [ScoredToken("A", 32, 21.5, 0.90)],  # high-conf top-ranked control A (Archive) -> no escalation!
+        ],
+    )
+    esc2 = FakeScoringBackend(
+        "dory2-l4-fake",
+        [
+            [ScoredToken("A", 32, 24.0, 0.96)],  # escalator corrects route -> click!
+        ],
+    )
+    act_esc = DecisionCascade(cfg, model=low_primary2, escalator=esc2).decide("archive this message", snap, allow_ocr=False)
+    assert act_esc.kind == ActionKind.CLICK and act_esc.stage == "decision_esc"
+    assert act_esc.element is not None and act_esc.element.label == "Archive"
+    assert len(esc2.score_prompts) == 1
+
+    # 4. Multi-step step 2+ (without cached plan): `goal_done?` verifier short-circuits with ActionKind.DONE!
+    done_primary = FakeScoringBackend(
+        "qwen35-fake",
+        [
+            [ScoredToken("Y", 56, 23.0, 0.92), ScoredToken("N", 45, 20.0, 0.04)],  # goal_done=YES
+        ],
+    )
+    hist = [StepRecord(step=1, action_kind="click", description="Click CheckBox 'Dark mode'", result="Clicked")]
+    act_done = DecisionCascade(cfg, model=done_primary).decide("turn on dark mode", snap, history=hist, step_num=2, allow_ocr=False)
+    assert act_done.kind == ActionKind.DONE and act_done.done is True
+    assert len(done_primary.score_prompts) == 1  # Stopped after goal_done, never ran route/control!
+
+
+def test_decision_gated_multi_step_planning_loop():
+    from blooddive.decider import ScoredToken
+
+    class FakePlannerDecider:
+        name = "qwen35-fake"
+        supports_vision = False
+        supports_native_tools = False
+        supports_decision_scoring = True
+
+        def __init__(self, scores: list[list[ScoredToken]], gens: list[str]):
+            self._scores = list(scores)
+            self._gens = list(gens)
+            self.score_prompts: list[str] = []
+            self.gen_calls: list[tuple[str, str]] = []
+
+        def score_prompt(self, prompt: str, image=None):
+            self.score_prompts.append(prompt)
+            return self._scores.pop(0)
+
+        def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 96, image=None) -> str:
+            self.gen_calls.append((system_prompt, user_prompt))
+            return self._gens.pop(0)
+
+        def ground_vision(self, *args, **kwargs):
+            return None
+
+    snap_prof = parse_tree_fixture('Button "Personal" (20, 40, 120, 32)\nButton "Work" (160, 40, 120, 32)', app_name="brave", window_title="Brave - Profiles")
+    snap_tab = parse_tree_fixture('Edit "Address and search bar" (20, 40, 400, 32)', app_name="brave", window_title="Work - New Tab - Brave")
+    snap_google = parse_tree_fixture('Edit "Search" (200, 200, 300, 32)', app_name="brave", window_title="Work - Google - Brave")
+
+    model = FakePlannerDecider(
+        scores=[
+            # Step 1: needs_plan=Y -> plan_subgoals -> starts at sub1 -> route=click(A) -> control=Work(A)
+            [ScoredToken("Y", 56, 22.0, 0.91)],
+            [ScoredToken("A", 32, 22.0, 0.92)],
+            [ScoredToken("A", 32, 23.0, 0.95)],
+            # Step 2 (plan cached!): check_subgoal_done(sub1)=Y (advances cursor!), check_subgoal_done(sub2)=N -> route=open_url(F)
+            [ScoredToken("Y", 56, 23.0, 0.93)],
+            [ScoredToken("N", 45, 22.5, 0.90)],
+            [ScoredToken("F", 37, 22.0, 0.93)],
+            # Step 3 (plan cached!): check_subgoal_done(sub2)=Y -> cursor==len(plan) -> DONE!
+            [ScoredToken("Y", 56, 23.0, 0.91)],
+        ],
+        gens=[
+            '["Click the Work profile", "Go to https://google.com"]',
+            '{"url": "https://google.com"}',
+        ],
+    )
+    cfg = Config(enable_decision_readout=True, enable_multi_step=True)
+    cascade = DecisionCascade(cfg, model=model)
+    goal = "use the work profile and go to google.com"
+
+    a1 = cascade.decide(goal, snap_prof, allow_ocr=False, step_num=1)
+    assert a1.kind == ActionKind.CLICK and a1.element and a1.element.label == "Work" and a1.done is False
+    assert "[plan 1/2:" in a1.thought
+
+    h1 = [StepRecord(step=1, action_kind="click", description=a1.description, result="Clicked Work")]
+    a2 = cascade.decide(goal, snap_tab, allow_ocr=False, history=h1, step_num=2)
+    assert a2.kind == ActionKind.OPEN_URL and a2.target_app == "https://google.com" and a2.done is False
+    assert "[plan 2/2:" in a2.thought
+
+    h2 = h1 + [StepRecord(step=2, action_kind="open_url", description=a2.description, result="Opened https://google.com")]
+    a3 = cascade.decide(goal, snap_google, allow_ocr=False, history=h2, step_num=3)
+    assert a3.kind == ActionKind.DONE and a3.done is True
+    # Planner ran ONCE on Step 1; Step 2 only ran the URL payload extractor (2 total generate calls)
+    assert len(model.gen_calls) == 2
+
+
+
+def test_blood_qwen35_score_prompt_ipc(tmp_path, monkeypatch):
+    from blooddive.models import BloodQwen35Backend
+
+    cfg = Config(enable_persistent_stream=True)
+    b = BloodQwen35Backend(cfg)
+    b._tmp_dir = tmp_path
+    sent: list[str] = []
+
+    monkeypatch.setattr(b, "_start_locked", lambda: None)
+
+    def fake_send(line: str, timeout_s: float = 20.0) -> str:
+        sent.append(line)
+        return "SCORE 1 32 22.5000 0.8400 'A'\nSCORE 2 33 20.1000 0.0800 'B'"
+
+    monkeypatch.setattr(b, "_send_cmd_locked", fake_send)
+    b.ctx_pos = 123
+    tokens = b.score_prompt("Pick A or B:")
+    assert len(sent) == 1 and sent[0].startswith("/score_file ")
+    assert len(tokens) == 2 and tokens[0].token == "A" and abs(tokens[0].prob - 0.84) < 1e-6
+    assert b.ctx_pos == 0  # /score_file clears KV state and syncs ctx_pos
+    assert list(tmp_path.iterdir()) == []
+

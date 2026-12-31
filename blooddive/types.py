@@ -332,6 +332,14 @@ class Config:
     confirm_app_switches: bool = False
     enable_multi_step: bool = True          # Observe -> reason -> act -> verify until the goal is done
     max_steps_per_task: int = 15
+    enable_decision_readout: bool = True    # Use single-pass logit scoring over unambiguous option codes
+    force_decision_readout: bool = False    # Force decision readout even on native-tool backends (gemma4)
+    decision_escalation_backend: Literal["none", "dory2", "gemma4"] = "none"
+    decision_escalation_loops: int = 4      # Loop depth when escalating low-confidence steps to Dory2.0-4B
+    decision_confidence_threshold: float = 0.50  # Escalate when primary top-1 prob < threshold
+    decision_margin_threshold: float = 0.70      # Escalate when top1-top2 logit margin < threshold (catches 54/46 binary coin flips!)
+    decision_abstain_threshold: float = 0.45     # Refuse blind clicks when prob < threshold (no escalator)
+    decision_confirm_threshold: float = 0.70     # Ask confirmation when prob is moderate
     route_threshold: float = 0.70
     element_threshold: float = 0.75
     consistency_check: bool = True
